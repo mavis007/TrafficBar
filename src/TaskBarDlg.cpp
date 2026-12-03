@@ -30,6 +30,14 @@
 #define IDM_INTERVAL_1S  40201
 #define IDM_INTERVAL_2S  40202
 #define IDM_INTERVAL_5S  40203
+#define IDM_FONT_SMALL   40301
+#define IDM_FONT_MEDIUM  40302
+#define IDM_FONT_LARGE   40303
+#define IDM_FONT_XLARGE  40304
+#define IDM_GAP_TIGHT    40401
+#define IDM_GAP_NORMAL   40402
+#define IDM_GAP_LOOSE    40403
+#define IDM_GAP_XLOOSE   40404
 #define IDM_AUTOSTART    40020
 #define IDM_ABOUT        40030
 #define IDM_EXIT         40010
@@ -241,6 +249,26 @@ static CString FormatPowerNum(double power)
     return s;
 }
 
+/// 字号档位：标签 / 数值 / 网速的字高（直接传给 CreateFont 的负值部分）
+struct FontScale
+{
+    int label;
+    int value;
+    int net;
+};
+
+static const FontScale kFontScales[] = {
+    {  9, 12, 11 },   // 小
+    { 10, 14, 13 },   // 中（默认，也是长期使用的观感基准）
+    { 11, 16, 15 },   // 大
+    { 13, 18, 17 },   // 特大
+};
+static const int kFontScaleCount = static_cast<int>(sizeof(kFontScales) / sizeof(kFontScales[0]));
+
+/// 两排额外间距的档位（像素）
+static const int kRowGaps[] = { -2, 0, 4, 8 };
+static const int kRowGapCount = static_cast<int>(sizeof(kRowGaps) / sizeof(kRowGaps[0]));
+
 // ---------------------------------------------------------------------------
 // CTaskBarDlg
 // ---------------------------------------------------------------------------
@@ -287,16 +315,7 @@ BOOL CTaskBarDlg::OnInitDialog()
     // 普通 GDI 子窗口整个吞掉（SetParent 成功但屏幕上什么都没有）
     ModifyStyleEx(0, WS_EX_TOOLWINDOW | WS_EX_LAYERED);
 
-    // 字体：标签用雅黑（灰），数值用 Consolas 粗体（彩色，数字等宽不跳）
-    m_fontLabel.CreateFont(-10, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-        ANTIALIASED_QUALITY, VARIABLE_PITCH | FF_SWISS, _T("Microsoft YaHei UI"));
-    m_fontValue.CreateFont(-14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-        ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, _T("Consolas"));
-    m_fontNet.CreateFont(-13, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-        ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, _T("Consolas"));
+    RebuildFonts();
 
     m_dark = IsTaskbarDark();
     LogProcessRights();
@@ -328,6 +347,8 @@ void CTaskBarDlg::LoadConfig()
     const CString& ini = ConfigPath();
     m_showMask = ::GetPrivateProfileIntW(L"display", L"ShowMask", SHOW_DEFAULT, ini);
     m_intervalMs = ::GetPrivateProfileIntW(L"display", L"IntervalMs", 1000, ini);
+    m_fontIndex = ::GetPrivateProfileIntW(L"display", L"FontSize", 1, ini);
+    m_rowGap = ::GetPrivateProfileIntW(L"display", L"RowGap", 0, ini);
 
     if (m_showMask == 0 || (m_showMask & SHOW_ALL) == 0)
         m_showMask = SHOW_DEFAULT;
@@ -335,6 +356,12 @@ void CTaskBarDlg::LoadConfig()
 
     if (m_intervalMs < 250) m_intervalMs = 250;
     if (m_intervalMs > 10000) m_intervalMs = 10000;
+
+    if (m_fontIndex < 0 || m_fontIndex >= kFontScaleCount)
+        m_fontIndex = 1;
+    // 行间距夹到允许的档位区间内，超出范围会让文字跑出窗口
+    if (m_rowGap < kRowGaps[0]) m_rowGap = kRowGaps[0];
+    if (m_rowGap > kRowGaps[kRowGapCount - 1]) m_rowGap = kRowGaps[kRowGapCount - 1];
 }
 
 void CTaskBarDlg::SaveConfig()
@@ -345,6 +372,10 @@ void CTaskBarDlg::SaveConfig()
     ::WritePrivateProfileStringW(L"display", L"ShowMask", v, ini);
     v.Format(_T("%u"), m_intervalMs);
     ::WritePrivateProfileStringW(L"display", L"IntervalMs", v, ini);
+    v.Format(_T("%d"), m_fontIndex);
+    ::WritePrivateProfileStringW(L"display", L"FontSize", v, ini);
+    v.Format(_T("%d"), m_rowGap);
+    ::WritePrivateProfileStringW(L"display", L"RowGap", v, ini);
 }
 
 // ---------------------------------------------------------------------------
@@ -463,16 +494,73 @@ void CTaskBarDlg::StopSampler()
 // ---------------------------------------------------------------------------
 // 布局
 // ---------------------------------------------------------------------------
+/// 各列宽度。列宽 = 标签宽度 + 数值宽度（含单位），两部分都随字号缩放。
+/// 只按数值缩放是不够的：小字号时标签「CPU」占的固定宽度会把数值和单位挤出去，
+/// 表现为「100 WGPU」这种串列。
+CTaskBarDlg::ColumnWidths CTaskBarDlg::GetColumnWidths() const
+{
+    const int idx = (m_fontIndex < 0) ? 0 : (m_fontIndex >= kFontScaleCount ? kFontScaleCount - 1 : m_fontIndex);
+    const FontScale& s = kFontScales[idx];
+
+    const double kl = s.label / 10.0;   // 标签字号系数（中档 = 1.0）
+    const double kv = s.value / 14.0;   // 数值字号系数（中档 = 1.0）
+
+    const int labelPart = static_cast<int>(26 * kl);
+    // 数值最宽是 3 位数（如 108）再跟一个单位字母，再加 3px 间隙。
+    // 系数留足余量，否则小字号下单位字母会压到下一列的标签上（108 WGPU 那种）。
+    const int valuePart = static_cast<int>(46 * kv);
+
+    ColumnWidths cw;
+    cw.net = static_cast<int>(64 * kv);          // 网速没有标签，只有文本
+    cw.cpu = labelPart + valuePart;
+    cw.gpu = labelPart + valuePart;
+    cw.sys = labelPart + static_cast<int>(56 * kv);
+    return cw;
+}
+
+/// 标签区宽度（随标签字号缩放，和 GetColumnWidths 保持同一套系数）
+int CTaskBarDlg::GetLabelWidth() const
+{
+    const int idx = (m_fontIndex < 0) ? 0 : (m_fontIndex >= kFontScaleCount ? kFontScaleCount - 1 : m_fontIndex);
+    return static_cast<int>(26 * kFontScales[idx].label / 10.0);
+}
+
 /// 按启用的显示项算窗口宽度。
 int CTaskBarDlg::CalcWidth() const
 {
+    const ColumnWidths cw = GetColumnWidths();
     int w = 4;
-    if (m_showMask & SHOW_NET) w += 64;
-    if (m_showMask & SHOW_CPU) w += 64;
-    if (m_showMask & SHOW_GPU) w += 64;
-    if (m_showMask & (SHOW_SYS | SHOW_BAT)) w += 74;
+    if (m_showMask & SHOW_NET) w += cw.net;
+    if (m_showMask & SHOW_CPU) w += cw.cpu;
+    if (m_showMask & SHOW_GPU) w += cw.gpu;
+    if (m_showMask & (SHOW_SYS | SHOW_BAT)) w += cw.sys;
     w += 4;
     return (w < 40) ? 40 : w;
+}
+
+/// 按当前字号档位重建三个字体。
+/// 标签用雅黑（灰色小字），数值和网速用 Consolas 粗体（等宽，位数变化不跳）。
+void CTaskBarDlg::RebuildFonts()
+{
+    if (m_fontLabel.GetSafeHandle() != nullptr)
+        m_fontLabel.DeleteObject();
+    if (m_fontValue.GetSafeHandle() != nullptr)
+        m_fontValue.DeleteObject();
+    if (m_fontNet.GetSafeHandle() != nullptr)
+        m_fontNet.DeleteObject();
+
+    const int idx = (m_fontIndex < 0) ? 0 : (m_fontIndex >= kFontScaleCount ? kFontScaleCount - 1 : m_fontIndex);
+    const FontScale& s = kFontScales[idx];
+
+    m_fontLabel.CreateFont(-s.label, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, VARIABLE_PITCH | FF_SWISS, _T("Microsoft YaHei UI"));
+    m_fontValue.CreateFont(-s.value, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, _T("Consolas"));
+    m_fontNet.CreateFont(-s.net, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, _T("Consolas"));
 }
 
 // ---------------------------------------------------------------------------
@@ -656,7 +744,9 @@ void CTaskBarDlg::DrawContent(CDC& dc, const CRect& rc, bool maskOnly)
     dc.SetBkMode(TRANSPARENT);
 
     const int H = rc.Height();
-    const int rowH = H / 2;
+    // 两排各占 (H - gap)/2，第一排贴上边、第二排贴下边。
+    // 这样 gap 变大时两排各自变矮但都不越界，不会像「整体平移」那样把字顶出窗口。
+    const int rowH = (H - m_rowGap) / 2;
 
     // 配色对齐 openrevo-hw-bar：深色/浅色各一套
     const COLORREF colDim = maskOnly ? RGB(255, 255, 255)
@@ -672,8 +762,15 @@ void CTaskBarDlg::DrawContent(CDC& dc, const CRect& rc, bool maskOnly)
     const COLORREF colDown = maskOnly ? RGB(255, 255, 255)
         : (m_dark ? RGB(0x6C, 0xB8, 0xFF) : RGB(0x1D, 0x4E, 0xD8));
 
-    const int labelW = 26;
+    const ColumnWidths cw = GetColumnWidths();
+    const int labelW = GetLabelWidth();
     CFont* oldFont = dc.GetCurrentFont();
+
+    // 第一排顶到上边，第二排顶到下边；中间自然留出 m_rowGap 的空隙
+    auto rowY = [&](int row) -> int
+    {
+        return (row == 0) ? 0 : (H - rowH);
+    };
 
     // 温度色阶：>=85 红，>=70 橙，其余用前景色
     auto heat = [&](float t, COLORREF normal) -> COLORREF
@@ -687,7 +784,7 @@ void CTaskBarDlg::DrawContent(CDC& dc, const CRect& rc, bool maskOnly)
     auto cell = [&](int x, int colW, int row, const CString& label, const CString& value,
         const CString& unit, COLORREF color)
     {
-        const int y = row * rowH;
+        const int y = rowY(row);
 
         CRect rcLabel(x, y, x + labelW - 4, y + rowH);
         dc.SelectObject(&m_fontLabel);
@@ -702,7 +799,7 @@ void CTaskBarDlg::DrawContent(CDC& dc, const CRect& rc, bool maskOnly)
         if (!unit.IsEmpty())
         {
             const CSize vs = dc.GetTextExtent(value);
-            CRect rcUnit(x + labelW + vs.cx + 3, y, x + colW + 24, y + rowH);
+            CRect rcUnit(x + labelW + vs.cx + 3, y, x + colW, y + rowH);
             dc.SelectObject(&m_fontLabel);
             dc.SetTextColor(colDim);
             dc.DrawText(unit, &rcUnit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -718,30 +815,31 @@ void CTaskBarDlg::DrawContent(CDC& dc, const CRect& rc, bool maskOnly)
         {
             CString s(arrow);
             s += FormatSpeedShort(bps);
-            CRect r(x, row * rowH, x + 64, (row + 1) * rowH);
+            const int y = rowY(row);
+            CRect r(x, y, x + cw.net, y + rowH);
             dc.SelectObject(&m_fontNet);
             dc.SetTextColor(color);
             dc.DrawText(s, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         };
         netCell(0, _T("↑"), m_view.txSpeed, colUp);
         netCell(1, _T("↓"), m_view.rxSpeed, colDown);
-        x += 64;
+        x += cw.net;
     }
 
     if (m_showMask & SHOW_CPU)
     {
-        cell(x, 64, 0, _T("CPU"), FormatPowerNum(m_view.cpuPower), _T("W"), colFg);
-        cell(x, 64, 1, _T("CPU"), FormatTempNum(m_view.cpuTemp), _T("°C"),
+        cell(x, cw.cpu, 0, _T("CPU"), FormatPowerNum(m_view.cpuPower), _T("W"), colFg);
+        cell(x, cw.cpu, 1, _T("CPU"), FormatTempNum(m_view.cpuTemp), _T("°C"),
             heat(m_view.cpuTemp, colFg));
-        x += 64;
+        x += cw.cpu;
     }
 
     if (m_showMask & SHOW_GPU)
     {
-        cell(x, 64, 0, _T("GPU"), FormatPowerNum(m_view.gpuPower), _T("W"), colFg);
-        cell(x, 64, 1, _T("GPU"), FormatTempNum(m_view.gpuTemp), _T("°C"),
+        cell(x, cw.gpu, 0, _T("GPU"), FormatPowerNum(m_view.gpuPower), _T("W"), colFg);
+        cell(x, cw.gpu, 1, _T("GPU"), FormatTempNum(m_view.gpuTemp), _T("°C"),
             heat(m_view.gpuTemp, colFg));
-        x += 64;
+        x += cw.gpu;
     }
 
     if (m_showMask & (SHOW_SYS | SHOW_BAT))
@@ -761,7 +859,7 @@ void CTaskBarDlg::DrawContent(CDC& dc, const CRect& rc, bool maskOnly)
                 if (cpuW > 0 || gpuW > 0)
                     totalW = (cpuW > 0 ? cpuW : 0) + (gpuW > 0 ? gpuW : 0);
             }
-            cell(x, 74, 0, _T("整机"), FormatPowerNum(totalW), _T("W"), colFg);
+            cell(x, cw.sys, 0, _T("整机"), FormatPowerNum(totalW), _T("W"), colFg);
         }
 
         if (m_showMask & SHOW_BAT)
@@ -791,9 +889,9 @@ void CTaskBarDlg::DrawContent(CDC& dc, const CRect& rc, bool maskOnly)
                 }
                 batColor = colWarm;
             }
-            cell(x, 74, 1, _T("电池"), batText, _T(""), batColor);
+            cell(x, cw.sys, 1, _T("电池"), batText, _T(""), batColor);
         }
-        x += 74;
+        x += cw.sys;
     }
 
     if (oldFont)
@@ -934,8 +1032,30 @@ void CTaskBarDlg::ShowTrayMenu(CPoint pt)
         : (m_intervalMs >= 2000) ? IDM_INTERVAL_2S : IDM_INTERVAL_1S;
     intervalMenu.CheckMenuRadioItem(IDM_INTERVAL_1S, IDM_INTERVAL_5S, curInterval, MF_BYCOMMAND);
 
+    // 字体大小
+    CMenu fontMenu;
+    fontMenu.CreatePopupMenu();
+    fontMenu.AppendMenu(MF_STRING, IDM_FONT_SMALL, _T("小"));
+    fontMenu.AppendMenu(MF_STRING, IDM_FONT_MEDIUM, _T("中"));
+    fontMenu.AppendMenu(MF_STRING, IDM_FONT_LARGE, _T("大"));
+    fontMenu.AppendMenu(MF_STRING, IDM_FONT_XLARGE, _T("特大"));
+    fontMenu.CheckMenuRadioItem(IDM_FONT_SMALL, IDM_FONT_XLARGE,
+        IDM_FONT_SMALL + m_fontIndex, MF_BYCOMMAND);
+
+    // 行间距
+    CMenu gapMenu;
+    gapMenu.CreatePopupMenu();
+    gapMenu.AppendMenu(MF_STRING, IDM_GAP_TIGHT, _T("紧凑"));
+    gapMenu.AppendMenu(MF_STRING, IDM_GAP_NORMAL, _T("标准"));
+    gapMenu.AppendMenu(MF_STRING, IDM_GAP_LOOSE, _T("宽松"));
+    gapMenu.AppendMenu(MF_STRING, IDM_GAP_XLOOSE, _T("更宽松"));
+    gapMenu.CheckMenuRadioItem(IDM_GAP_TIGHT, IDM_GAP_XLOOSE,
+        IDM_GAP_TIGHT + (m_rowGap - kRowGaps[0]) / 4, MF_BYCOMMAND);
+
     menu.AppendMenu(MF_POPUP, reinterpret_cast<UINT_PTR>(showMenu.GetSafeHmenu()), _T("显示项"));
     menu.AppendMenu(MF_POPUP, reinterpret_cast<UINT_PTR>(intervalMenu.GetSafeHmenu()), _T("刷新间隔"));
+    menu.AppendMenu(MF_POPUP, reinterpret_cast<UINT_PTR>(fontMenu.GetSafeHmenu()), _T("字体大小"));
+    menu.AppendMenu(MF_POPUP, reinterpret_cast<UINT_PTR>(gapMenu.GetSafeHmenu()), _T("行间距"));
     menu.AppendMenu(MF_SEPARATOR);
     menu.AppendMenu(MF_STRING, IDM_AUTOSTART, _T("开机自启动"));
     menu.CheckMenuItem(IDM_AUTOSTART, IsAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED);
@@ -950,6 +1070,8 @@ void CTaskBarDlg::ShowTrayMenu(CPoint pt)
     menu.Detach();
     showMenu.Detach();
     intervalMenu.Detach();
+    fontMenu.Detach();
+    gapMenu.Detach();
 
     bool needRelayout = false;
     switch (cmd)
@@ -974,6 +1096,14 @@ void CTaskBarDlg::ShowTrayMenu(CPoint pt)
     case IDM_INTERVAL_1S: m_intervalMs = 1000; break;
     case IDM_INTERVAL_2S: m_intervalMs = 2000; break;
     case IDM_INTERVAL_5S: m_intervalMs = 5000; break;
+    case IDM_FONT_SMALL:  m_fontIndex = 0; RebuildFonts(); needRelayout = true; break;
+    case IDM_FONT_MEDIUM: m_fontIndex = 1; RebuildFonts(); needRelayout = true; break;
+    case IDM_FONT_LARGE:  m_fontIndex = 2; RebuildFonts(); needRelayout = true; break;
+    case IDM_FONT_XLARGE: m_fontIndex = 3; RebuildFonts(); needRelayout = true; break;
+    case IDM_GAP_TIGHT:  m_rowGap = kRowGaps[0]; needRelayout = true; break;
+    case IDM_GAP_NORMAL: m_rowGap = kRowGaps[1]; needRelayout = true; break;
+    case IDM_GAP_LOOSE:  m_rowGap = kRowGaps[2]; needRelayout = true; break;
+    case IDM_GAP_XLOOSE: m_rowGap = kRowGaps[3]; needRelayout = true; break;
     case IDM_AUTOSTART:
         SetAutoStart(!IsAutoStartEnabled());
         break;

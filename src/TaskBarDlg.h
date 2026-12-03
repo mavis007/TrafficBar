@@ -128,6 +128,16 @@ private:
     /// 按启用的显示项算窗口宽度
     int CalcWidth() const;
 
+    /// 各列宽度（随字号缩放，否则大字号会串列）
+    struct ColumnWidths { int net, cpu, gpu, sys; };
+    ColumnWidths GetColumnWidths() const;
+
+    /// 标签区宽度（随标签字号缩放）
+    int GetLabelWidth() const;
+
+    /// 按 m_fontIndex 重建三个字体（改字号后必须调用）
+    void RebuildFonts();
+
     /// 配置读写（exe 同目录 config.ini）
     void LoadConfig();
     void SaveConfig();
@@ -144,6 +154,8 @@ private:
 
     UINT m_showMask{ SHOW_DEFAULT };   ///< 启用哪些显示项
     UINT m_intervalMs{ 1000 };         ///< 采样间隔
+    int m_fontIndex{ 1 };              ///< 字号档位：0=小 1=中 2=大 3=特大
+    int m_rowGap{ 0 };                 ///< 两排额外间距（像素），正数拉开、负数靠近
 
     bool m_dark{ true };
     bool m_trayAdded{ false };
