@@ -1,4 +1,4 @@
-﻿# TrafficBar
+# TrafficBar
 
 **Network speed, CPU/GPU temperature & power, and battery status — right on your Windows 11 taskbar.**
 
@@ -190,6 +190,60 @@ Other possibilities:
 
 When plugged in with a full battery, the pack neither charges nor discharges, so this
 value simply isn't measurable. Expected behavior.
+
+---
+
+## Changelog
+
+Latest builds on [Releases](https://github.com/mavis007/TrafficBar/releases).
+
+### v1.0.5 — Stability and configurability
+
+- **Sampling moved off the UI thread**: walking the `LibreHardwareMonitor` hardware tree can take
+  an unpredictable amount of time. It used to run inside the message loop, so a misbehaving
+  driver would freeze the window. Now a dedicated thread samples and the UI only reads a snapshot
+- **SEH guard around hardware sampling**: three consecutive faults disable the hardware portion
+  and fall back to network-only, instead of taking the process down
+- **Full context menu**: toggle each display item independently (net / CPU / GPU / total / battery),
+  refresh interval (1 / 2 / 5 s), and an About dialog
+- **Self-fitting layout**: disabled items take no space, so the width follows the content
+  (136 px with net+CPU only, 274 px with everything on)
+- Settings persisted to `config.ini`
+- GitHub Actions build pipeline
+
+### v1.0.4 — Hardware tree diagnostics
+
+- On first sample, the hardware tree enumerated by LibreHardwareMonitor is written to `debug.log`,
+  to diagnose platforms that report no data
+- Fixed the diagnostic misclassifying frequency sensors as temperature (it printed bogus values
+  such as 4756 °C)
+
+### v1.0.3 — Driver bundled
+
+- `dist/PawnIO.sys` ships with the release (83 KB, GPL-2.0)
+- On first launch, if the driver is missing, the app asks and then installs it automatically:
+  copy driver → register kernel service → write uninstall info
+- Ships 2.0.1 rather than the newer 2.2.0: the latter's signature lives in a `.cat` file, so
+  distributing the bare `.sys` makes Windows refuse to load it
+
+### v1.0.2 — PawnIO detection
+
+- Detects the PawnIO driver at startup and prints the install command in the log when missing
+- Readings ≤ 0 are treated as invalid, so a missing driver no longer shows misleading `0°C / 0W`
+
+### v1.0.1 — AMD APU support
+
+- Fixed a `null` sensor value throwing an exception that **aborted the whole collection pass**
+  (common on AMD platforms)
+- Walk `SubHardware` to find the APU integrated GPU, which hangs off the CPU node
+- Added a diagnostic reading line every 30 s (`HW cpu=..C/..W gpu=..C/..W`)
+- New icon: whale plus ascending bar chart
+
+### v1.0.0 — Initial release
+
+- Taskbar docking with per-pixel transparent background
+- Five readings: upload/download speed, CPU and GPU temperature & power, total power, battery
+- Tray icon, single instance
 
 ---
 
