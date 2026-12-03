@@ -38,7 +38,6 @@ public:
     double SystemPowerW() const;
 
     /// 电池一句话状态，例如 "78%" / "AC" / "满"
-    CString StatusText() const;
 
 private:
     double m_rateMw{};

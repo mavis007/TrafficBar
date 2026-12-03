@@ -21,8 +21,38 @@
 #include "TaskBarDlg.h"
 #include "resource.h"
 
-#define IDM_AUTOSTART 40020
-#define IDM_EXIT 40010
+// 菜单命令
+#define IDM_SHOW_NET     40101
+#define IDM_SHOW_CPU     40102
+#define IDM_SHOW_GPU     40103
+#define IDM_SHOW_SYS     40104
+#define IDM_SHOW_BAT     40105
+#define IDM_INTERVAL_1S  40201
+#define IDM_INTERVAL_2S  40202
+#define IDM_INTERVAL_5S  40203
+#define IDM_AUTOSTART    40020
+#define IDM_ABOUT        40030
+#define IDM_EXIT         40010
+
+// 硬件采样连续崩溃这么多次后就停掉，避免每秒炸一次拖垮进程
+static const int kMaxHwFailures = 3;
+
+/// 配置文件路径（exe 同目录 config.ini）
+static CString& ConfigPath()
+{
+    static CString path;
+    if (path.IsEmpty())
+    {
+        wchar_t exe[MAX_PATH]{};
+        ::GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        path = exe;
+        const int slash = path.ReverseFind(L'\\');
+        if (slash > 0)
+            path = path.Left(slash + 1);
+        path += L"config.ini";
+    }
+    return path;
+}
 
 /// 是否已设开机自启
 static bool IsAutoStartEnabled()
@@ -157,6 +187,8 @@ static void LogProcessRights()
     }
     ::CloseHandle(tok);
 }
+
+/// 任务栏当前是否深色（跟随系统「Windows 模式」）
 static bool IsTaskbarDark()
 {
     DWORD v = 1, sz = sizeof(v), type = 0;
@@ -170,22 +202,6 @@ static bool IsTaskbarDark()
         ::RegCloseKey(k);
     }
     return v == 0; // SystemUsesLightTheme = 0 → 深色
-}
-
-static CString FormatSpeed(double bps)
-{
-    CString s;
-    if (bps < 1.0)
-        s = _T("0 B/s");
-    else if (bps < 1024.0)
-        s.Format(_T("%.0f B/s"), bps);
-    else if (bps < 1024.0 * 1024.0)
-        s.Format(_T("%.0f K/s"), bps / 1024.0);
-    else if (bps < 1024.0 * 1024.0 * 1024.0)
-        s.Format(_T("%.1f M/s"), bps / 1024.0 / 1024.0);
-    else
-        s.Format(_T("%.2f G/s"), bps / 1024.0 / 1024.0 / 1024.0);
-    return s;
 }
 
 /// 网速简写：↑10K/s 这种连写形式，< 512 B/s 直接显示 0
@@ -243,6 +259,7 @@ CTaskBarDlg::CTaskBarDlg()
 
 CTaskBarDlg::~CTaskBarDlg()
 {
+    StopSampler();
     if (m_hQuitEvent)
         ::CloseHandle(m_hQuitEvent);
 }
@@ -255,16 +272,16 @@ CTaskBarDlg::~CTaskBarDlg()
 /// 「锚点没变就不重排」判断会让它再也回不来（排查了很久的一个坑）。
 BOOL CTaskBarDlg::Create()
 {
-    // 注意：CDialogEx::Create 内部会触发 OnInitDialog，DockOnce 在那里已经把窗口
-    // 定位到任务栏上；这里绝不能再 SetWindowPos 挪走，否则窗口会停在屏幕外，
-    // 而 DockOnce 的缓存判断会让它再也回不来。
     return CDialogEx::Create(IDD_TASKBAR_DLG, nullptr);
 }
 
-/// 初始化：窗口样式、字体、退出信号、定时器、嵌入、托盘。
+/// 初始化：配置、窗口样式、字体、退出信号、采样线程、嵌入、托盘。
 BOOL CTaskBarDlg::OnInitDialog()
 {
     CDialogEx::OnInitDialog();
+
+    LoadConfig();
+    m_w = CalcWidth();
 
     // 关键：必须用分层窗口，否则 Win11 的 XAML 任务栏会把 SetParent 上来的
     // 普通 GDI 子窗口整个吞掉（SetParent 成功但屏幕上什么都没有）
@@ -291,13 +308,11 @@ BOOL CTaskBarDlg::OnInitDialog()
     SECURITY_ATTRIBUTES sa{ sizeof(SECURITY_ATTRIBUTES), &sd, FALSE };
     m_hQuitEvent = ::CreateEventW(&sa, TRUE, FALSE, L"Local\\TrafficBar_Quit");
 
-    m_net.Sample();
-    m_bat.Sample();
-    m_hw.Init();
-    if (m_hw.Available())
-        m_hw.Sample();
+    // 采样放到后台线程，UI 线程只负责读快照和绘制
+    StartSampler();
 
-    SetTimer(TIMER_SAMPLE, 1000, nullptr);
+    // 重绘定时器固定 1 秒，采样节奏由线程自己控制
+    SetTimer(TIMER_REDRAW, 1000, nullptr);
     SetTimer(TIMER_DOCK, 1000, nullptr);
 
     DockOnce();
@@ -305,6 +320,164 @@ BOOL CTaskBarDlg::OnInitDialog()
     return TRUE;
 }
 
+// ---------------------------------------------------------------------------
+// 配置
+// ---------------------------------------------------------------------------
+void CTaskBarDlg::LoadConfig()
+{
+    const CString& ini = ConfigPath();
+    m_showMask = ::GetPrivateProfileIntW(L"display", L"ShowMask", SHOW_DEFAULT, ini);
+    m_intervalMs = ::GetPrivateProfileIntW(L"display", L"IntervalMs", 1000, ini);
+
+    if (m_showMask == 0 || (m_showMask & SHOW_ALL) == 0)
+        m_showMask = SHOW_DEFAULT;
+    m_showMask &= SHOW_ALL;
+
+    if (m_intervalMs < 250) m_intervalMs = 250;
+    if (m_intervalMs > 10000) m_intervalMs = 10000;
+}
+
+void CTaskBarDlg::SaveConfig()
+{
+    const CString& ini = ConfigPath();
+    CString v;
+    v.Format(_T("%u"), m_showMask);
+    ::WritePrivateProfileStringW(L"display", L"ShowMask", v, ini);
+    v.Format(_T("%u"), m_intervalMs);
+    ::WritePrivateProfileStringW(L"display", L"IntervalMs", v, ini);
+}
+
+// ---------------------------------------------------------------------------
+// 后台采样
+// ---------------------------------------------------------------------------
+/// 包一层 SEH 保护硬件采样。
+///
+/// 必须放在独立的裸函数里：MSVC 不允许在「有对象需要析构」的函数中使用 __try
+/// （C2712），而采样线程里有 CSingleLock 这类对象。这里不碰任何对象，才合法。
+static bool SafeHwSample(CHardwareSampler* hw)
+{
+    __try
+    {
+        hw->Sample();
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+/// 采样线程体。
+///
+/// 这里做了两件 UI 线程不能做的事：
+///   1. 把硬件采样隔离出去 —— LHM 遍历硬件树耗时不可控，驱动异常时能卡几百毫秒；
+///   2. 用 SEH 兜住硬件模块的意外崩溃 —— 连续失败 kMaxHwFailures 次就停掉硬件部分，
+///      宁可只显示网速，也不能让整个程序挂掉。
+UINT AFX_CDECL CTaskBarDlg::SamplerProc(LPVOID p)
+{
+    auto* self = static_cast<CTaskBarDlg*>(p);
+    int hwFailures = 0;
+    bool hwDisabled = false;
+
+    // 初始化只做一次（硬件模块初始化很慢，还会弹驱动安装提示）
+    self->m_hw.Init();
+
+    while (!self->m_stopSampler)
+    {
+        self->m_net.Sample();
+        self->m_bat.Sample();
+
+        if (!hwDisabled && self->m_hw.Available())
+        {
+            if (!SafeHwSample(&self->m_hw))
+            {
+                if (++hwFailures >= kMaxHwFailures)
+                {
+                    hwDisabled = true;
+                    LogLine(_T("硬件采样连续异常，已停用硬件部分（网速不受影响）"));
+                }
+            }
+            else
+            {
+                hwFailures = 0;
+            }
+        }
+
+        SampleSnapshot s;
+        s.txSpeed = self->m_net.TxSpeed();
+        s.rxSpeed = self->m_net.RxSpeed();
+        s.powerOnline = self->m_bat.PowerOnline();
+        s.charging = self->m_bat.Charging();
+        s.batteryPercent = self->m_bat.BatteryPercent();
+        s.runtimeMin = self->m_bat.RuntimeMinutes();
+        s.systemPowerW = self->m_bat.SystemPowerW();
+        s.hwAvailable = self->m_hw.Available() && !hwDisabled;
+        if (s.hwAvailable)
+        {
+            s.cpuTemp = self->m_hw.CpuTemp();
+            s.cpuPower = self->m_hw.CpuPower();
+            s.gpuTemp = self->m_hw.GpuTemp();
+            s.gpuPower = self->m_hw.GpuPower();
+        }
+
+        {
+            CSingleLock lock(&self->m_csSnapshot, TRUE);
+            self->m_snap = s;
+        }
+
+        // 分段睡眠，让退出信号最多等 100ms
+        const UINT interval = self->m_intervalMs;
+        for (UINT waited = 0; waited < interval && !self->m_stopSampler; waited += 100)
+            ::Sleep(100);
+    }
+    return 0;
+}
+
+void CTaskBarDlg::StartSampler()
+{
+    m_stopSampler = false;
+    m_pSampler = AfxBeginThread(SamplerProc, this, THREAD_PRIORITY_BELOW_NORMAL,
+        0, CREATE_SUSPENDED);
+    if (m_pSampler != nullptr)
+    {
+        m_pSampler->m_bAutoDelete = FALSE;
+        m_pSampler->ResumeThread();
+    }
+    else
+    {
+        LogLine(_T("采样线程创建失败，硬件数据将不可用"));
+    }
+}
+
+void CTaskBarDlg::StopSampler()
+{
+    m_stopSampler = true;
+    if (m_pSampler != nullptr)
+    {
+        ::WaitForSingleObject(m_pSampler->m_hThread, 3000);
+        delete m_pSampler;
+        m_pSampler = nullptr;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 布局
+// ---------------------------------------------------------------------------
+/// 按启用的显示项算窗口宽度。
+int CTaskBarDlg::CalcWidth() const
+{
+    int w = 4;
+    if (m_showMask & SHOW_NET) w += 64;
+    if (m_showMask & SHOW_CPU) w += 64;
+    if (m_showMask & SHOW_GPU) w += 64;
+    if (m_showMask & (SHOW_SYS | SHOW_BAT)) w += 74;
+    w += 4;
+    return (w < 40) ? 40 : w;
+}
+
+// ---------------------------------------------------------------------------
+// 托盘
+// ---------------------------------------------------------------------------
 void CTaskBarDlg::InitTray()
 {
     m_nid.cbSize = sizeof(NOTIFYICONDATA);
@@ -329,16 +502,18 @@ void CTaskBarDlg::RemoveTray()
     }
 }
 
-/// 定时器：采样 + 定位。
-/// 采样用 1 秒；定位也 1 秒一次，用来跟随任务栏图标增减、分辨率或方向变化。
+// ---------------------------------------------------------------------------
+// 消息处理
+// ---------------------------------------------------------------------------
+/// 定时器：只做「取快照 + 重绘」和定位，采样在工作线程里跑。
 void CTaskBarDlg::OnTimer(UINT_PTR nIDEvent)
 {
-    if (nIDEvent == TIMER_SAMPLE)
+    if (nIDEvent == TIMER_REDRAW)
     {
-        m_net.Sample();
-        m_bat.Sample();
-        if (m_hw.Available())
-            m_hw.Sample();
+        {
+            CSingleLock lock(&m_csSnapshot, TRUE);
+            m_view = m_snap;      // 拷一份出来再画，避免绘制期间被改写
+        }
         m_dark = IsTaskbarDark();
         UpdateLayered();
 
@@ -358,8 +533,9 @@ void CTaskBarDlg::OnTimer(UINT_PTR nIDEvent)
 
 void CTaskBarDlg::OnDestroy()
 {
-    KillTimer(TIMER_SAMPLE);
+    KillTimer(TIMER_REDRAW);
     KillTimer(TIMER_DOCK);
+    StopSampler();
     RemoveTray();
     ::PostQuitMessage(0);
     CDialogEx::OnDestroy();
@@ -464,7 +640,6 @@ void CTaskBarDlg::DockOnce()
 /// 这里只负责响应重绘请求、保持 WM_PAINT 不被反复触发。
 void CTaskBarDlg::OnPaint()
 {
-    // 分层窗口的内容由 UpdateLayeredWindow 直接推给 DWM，这里只为验证重绘请求
     CPaintDC dc(this);
     UpdateLayered();
 }
@@ -497,11 +672,7 @@ void CTaskBarDlg::DrawContent(CDC& dc, const CRect& rc, bool maskOnly)
     const COLORREF colDown = maskOnly ? RGB(255, 255, 255)
         : (m_dark ? RGB(0x6C, 0xB8, 0xFF) : RGB(0x1D, 0x4E, 0xD8));
 
-    // 列：网速 / CPU / GPU / 整机·电池
-    const int colX[4] = { 4, 58, 122, 186 };
-    const int colW[4] = { 54, 64, 64, 74 };
     const int labelW = 26;
-
     CFont* oldFont = dc.GetCurrentFont();
 
     // 温度色阶：>=85 红，>=70 橙，其余用前景色
@@ -512,11 +683,10 @@ void CTaskBarDlg::DrawContent(CDC& dc, const CRect& rc, bool maskOnly)
         return normal;
     };
 
-    // 标签 + 数值 + 单位（单位用灰色小字跟在数值后，和 hw-bar 一致）
-    auto cell = [&](int col, int row, const CString& label, const CString& value,
+    // 标签 + 数值 + 单位（单位用灰色小字跟在数值后）
+    auto cell = [&](int x, int colW, int row, const CString& label, const CString& value,
         const CString& unit, COLORREF color)
     {
-        const int x = colX[col];
         const int y = row * rowH;
 
         CRect rcLabel(x, y, x + labelW - 4, y + rowH);
@@ -526,90 +696,110 @@ void CTaskBarDlg::DrawContent(CDC& dc, const CRect& rc, bool maskOnly)
 
         dc.SelectObject(&m_fontValue);
         dc.SetTextColor(color);
-        CRect rcValue(x + labelW, y, x + colW[col], y + rowH);
+        CRect rcValue(x + labelW, y, x + colW, y + rowH);
         dc.DrawText(value, &rcValue, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         if (!unit.IsEmpty())
         {
             const CSize vs = dc.GetTextExtent(value);
-            CRect rcUnit(x + labelW + vs.cx + 3, y, x + colW[col] + 24, y + rowH);
+            CRect rcUnit(x + labelW + vs.cx + 3, y, x + colW + 24, y + rowH);
             dc.SelectObject(&m_fontLabel);
             dc.SetTextColor(colDim);
             dc.DrawText(unit, &rcUnit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
     };
 
-    // 第一列：网速整体彩色连写
-    auto netCell = [&](int row, LPCTSTR arrow, double bps, COLORREF color)
-    {
-        CString s(arrow);
-        s += FormatSpeedShort(bps);
-        CRect rc(colX[0], row * rowH, colX[0] + colW[0] + 20, (row + 1) * rowH);
-        dc.SelectObject(&m_fontNet);
-        dc.SetTextColor(color);
-        dc.DrawText(s, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    };
+    // 按启用项依次排布，隐藏的项不占位置
+    int x = 4;
 
-    netCell(0, _T("↑"), m_net.TxSpeed(), colUp);
-    netCell(1, _T("↓"), m_net.RxSpeed(), colDown);
-
-    // CPU / GPU：上排温度，下排功耗
-    const float cpuT = m_hw.CpuTemp();
-    const float gpuT = m_hw.GpuTemp();
-    cell(1, 0, _T("CPU"), FormatPowerNum(m_hw.CpuPower()), _T("W"), colFg);
-    cell(1, 1, _T("CPU"), FormatTempNum(cpuT), _T("°C"), heat(cpuT, colFg));
-    cell(2, 0, _T("GPU"), FormatPowerNum(m_hw.GpuPower()), _T("W"), colFg);
-    cell(2, 1, _T("GPU"), FormatTempNum(gpuT), _T("°C"), heat(gpuT, colFg));
-
-    // 整机功耗：放电时用电芯实测放电功率，插电时回退到 CPU+GPU 相加
-    const bool onBattery = !m_bat.PowerOnline();
-    const double dischargeW = m_bat.SystemPowerW();
-    double totalW = -1.0;
-    if (onBattery && dischargeW > 0)
+    if (m_showMask & SHOW_NET)
     {
-        totalW = dischargeW;
-    }
-    else
-    {
-        const double cpuW = m_hw.CpuPower();
-        const double gpuW = m_hw.GpuPower();
-        if (cpuW > 0 || gpuW > 0)
-            totalW = (cpuW > 0 ? cpuW : 0) + (gpuW > 0 ? gpuW : 0);
-    }
-    cell(3, 0, _T("整机"), FormatPowerNum(totalW), _T("W"), colFg);
-
-    // 电池：接着电显示 AC，否则显示电量
-    // 电池：充电/接着电显示 AC，脱电显示剩余续航（和 hw-bar 一致）
-    const bool charging = m_bat.PowerOnline() || m_bat.Charging();
-    CString batText;
-    COLORREF batColor = colFg;
-    if (charging)
-    {
-        batText = _T("AC");
-    }
-    else
-    {
-        const int m = m_bat.RuntimeMinutes();
-        if (m <= 0 || m > 1440)
+        auto netCell = [&](int row, LPCTSTR arrow, double bps, COLORREF color)
         {
-            batText = _T("--");
-        }
-        else
+            CString s(arrow);
+            s += FormatSpeedShort(bps);
+            CRect r(x, row * rowH, x + 64, (row + 1) * rowH);
+            dc.SelectObject(&m_fontNet);
+            dc.SetTextColor(color);
+            dc.DrawText(s, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        };
+        netCell(0, _T("↑"), m_view.txSpeed, colUp);
+        netCell(1, _T("↓"), m_view.rxSpeed, colDown);
+        x += 64;
+    }
+
+    if (m_showMask & SHOW_CPU)
+    {
+        cell(x, 64, 0, _T("CPU"), FormatPowerNum(m_view.cpuPower), _T("W"), colFg);
+        cell(x, 64, 1, _T("CPU"), FormatTempNum(m_view.cpuTemp), _T("°C"),
+            heat(m_view.cpuTemp, colFg));
+        x += 64;
+    }
+
+    if (m_showMask & SHOW_GPU)
+    {
+        cell(x, 64, 0, _T("GPU"), FormatPowerNum(m_view.gpuPower), _T("W"), colFg);
+        cell(x, 64, 1, _T("GPU"), FormatTempNum(m_view.gpuTemp), _T("°C"),
+            heat(m_view.gpuTemp, colFg));
+        x += 64;
+    }
+
+    if (m_showMask & (SHOW_SYS | SHOW_BAT))
+    {
+        if (m_showMask & SHOW_SYS)
         {
-            const int h = m / 60;
-            const int mm = m % 60;
-            if (h > 0)
-                batText.Format(_T("%dh%02d"), h, mm);
+            // 整机功耗：放电时用电芯实测放电功率，插电时回退到 CPU+GPU 相加
+            double totalW = -1.0;
+            if (!m_view.powerOnline && m_view.systemPowerW > 0)
+            {
+                totalW = m_view.systemPowerW;
+            }
             else
-                batText.Format(_T("%dm"), m);
+            {
+                const double cpuW = m_view.cpuPower;
+                const double gpuW = m_view.gpuPower;
+                if (cpuW > 0 || gpuW > 0)
+                    totalW = (cpuW > 0 ? cpuW : 0) + (gpuW > 0 ? gpuW : 0);
+            }
+            cell(x, 74, 0, _T("整机"), FormatPowerNum(totalW), _T("W"), colFg);
         }
-        batColor = colWarm;
+
+        if (m_showMask & SHOW_BAT)
+        {
+            // 电池：接着电显示 AC，脱电显示剩余续航
+            CString batText;
+            COLORREF batColor = colFg;
+            if (m_view.powerOnline || m_view.charging)
+            {
+                batText = _T("AC");
+            }
+            else
+            {
+                const int m = m_view.runtimeMin;
+                if (m <= 0 || m > 1440)
+                {
+                    batText = _T("--");
+                }
+                else
+                {
+                    const int h = m / 60;
+                    const int mm = m % 60;
+                    if (h > 0)
+                        batText.Format(_T("%dh%02d"), h, mm);
+                    else
+                        batText.Format(_T("%dm"), m);
+                }
+                batColor = colWarm;
+            }
+            cell(x, 74, 1, _T("电池"), batText, _T(""), batColor);
+        }
+        x += 74;
     }
-    cell(3, 1, _T("电池"), batText, _T(""), batColor);
 
     if (oldFont)
         dc.SelectObject(oldFont);
 }
+
 /// 用逐像素 alpha 把内容推给窗口。
 ///
 /// 为什么不用色键抠像（SetLayeredWindowAttributes + LWA_COLORKEY）：
@@ -635,6 +825,8 @@ void CTaskBarDlg::UpdateLayered()
             return;
         if (!m_dibMask.Create(w, h))
             return;
+        m_dibW = w;
+        m_dibH = h;
     }
 
     // 颜色层：黑底彩色文字（在纯黑上混合，正好得到预乘 alpha 的 RGB）
@@ -700,32 +892,108 @@ LRESULT CTaskBarDlg::OnTrayIcon(WPARAM wParam, LPARAM lParam)
     return 0;
 }
 
-/// 右键菜单：开机自启动开关、退出。
+/// 关于：版本号 + 项目地址
+void CTaskBarDlg::ShowAbout()
+{
+    CString msg;
+    msg.Format(_T("TrafficBar  任务栏硬件监控\n\n")
+        _T("版本 %d.%d.%d\n\n")
+        _T("https://github.com/mavis007/TrafficBar\n\n")
+        _T("基于 OpenHardwareMonitorApi / LibreHardwareMonitor\n")
+        _T("GPL-3.0 License"),
+        VER_MAJOR, VER_MINOR, VER_PATCH);
+    ::MessageBox(GetSafeHwnd(), msg, _T("关于 TrafficBar"), MB_OK | MB_ICONINFORMATION);
+}
+
+/// 右键菜单：显示项开关、刷新间隔、开机自启、关于、退出。
 /// 菜单弹出前要 SetForegroundWindow，否则点菜单外面时菜单不消失。
 void CTaskBarDlg::ShowTrayMenu(CPoint pt)
 {
     CMenu menu;
     menu.CreatePopupMenu();
-    menu.AppendMenu(MF_STRING, IDM_AUTOSTART, _T("开机自启动"));
-    menu.AppendMenu(MF_SEPARATOR);
-    menu.AppendMenu(MF_STRING, IDM_EXIT, _T("退出"));
 
+    CMenu showMenu;
+    showMenu.CreatePopupMenu();
+    showMenu.AppendMenu(MF_STRING, IDM_SHOW_NET, _T("网速"));
+    showMenu.AppendMenu(MF_STRING, IDM_SHOW_CPU, _T("CPU"));
+    showMenu.AppendMenu(MF_STRING, IDM_SHOW_GPU, _T("GPU"));
+    showMenu.AppendMenu(MF_STRING, IDM_SHOW_SYS, _T("整机功耗"));
+    showMenu.AppendMenu(MF_STRING, IDM_SHOW_BAT, _T("电池"));
+    showMenu.CheckMenuItem(IDM_SHOW_NET, (m_showMask & SHOW_NET) ? MF_CHECKED : MF_UNCHECKED);
+    showMenu.CheckMenuItem(IDM_SHOW_CPU, (m_showMask & SHOW_CPU) ? MF_CHECKED : MF_UNCHECKED);
+    showMenu.CheckMenuItem(IDM_SHOW_GPU, (m_showMask & SHOW_GPU) ? MF_CHECKED : MF_UNCHECKED);
+    showMenu.CheckMenuItem(IDM_SHOW_SYS, (m_showMask & SHOW_SYS) ? MF_CHECKED : MF_UNCHECKED);
+    showMenu.CheckMenuItem(IDM_SHOW_BAT, (m_showMask & SHOW_BAT) ? MF_CHECKED : MF_UNCHECKED);
+
+    CMenu intervalMenu;
+    intervalMenu.CreatePopupMenu();
+    intervalMenu.AppendMenu(MF_STRING, IDM_INTERVAL_1S, _T("1 秒"));
+    intervalMenu.AppendMenu(MF_STRING, IDM_INTERVAL_2S, _T("2 秒"));
+    intervalMenu.AppendMenu(MF_STRING, IDM_INTERVAL_5S, _T("5 秒"));
+    const UINT curInterval = (m_intervalMs >= 5000) ? IDM_INTERVAL_5S
+        : (m_intervalMs >= 2000) ? IDM_INTERVAL_2S : IDM_INTERVAL_1S;
+    intervalMenu.CheckMenuRadioItem(IDM_INTERVAL_1S, IDM_INTERVAL_5S, curInterval, MF_BYCOMMAND);
+
+    menu.AppendMenu(MF_POPUP, reinterpret_cast<UINT_PTR>(showMenu.GetSafeHmenu()), _T("显示项"));
+    menu.AppendMenu(MF_POPUP, reinterpret_cast<UINT_PTR>(intervalMenu.GetSafeHmenu()), _T("刷新间隔"));
+    menu.AppendMenu(MF_SEPARATOR);
+    menu.AppendMenu(MF_STRING, IDM_AUTOSTART, _T("开机自启动"));
     menu.CheckMenuItem(IDM_AUTOSTART, IsAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED);
+    menu.AppendMenu(MF_SEPARATOR);
+    menu.AppendMenu(MF_STRING, IDM_ABOUT, _T("关于"));
+    menu.AppendMenu(MF_STRING, IDM_EXIT, _T("退出"));
 
     ::SetForegroundWindow(GetSafeHwnd());
     UINT cmd = menu.TrackPopupMenu(TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, this);
 
+    // 子菜单句柄由 popup 菜单自己管理，TrackPopupMenu 返回后再分离，避免重复销毁
+    menu.Detach();
+    showMenu.Detach();
+    intervalMenu.Detach();
+
+    bool needRelayout = false;
     switch (cmd)
     {
+    case IDM_SHOW_NET:
+    case IDM_SHOW_CPU:
+    case IDM_SHOW_GPU:
+    case IDM_SHOW_SYS:
+    case IDM_SHOW_BAT:
+    {
+        UINT bit = (cmd == IDM_SHOW_NET) ? SHOW_NET
+            : (cmd == IDM_SHOW_CPU) ? SHOW_CPU
+            : (cmd == IDM_SHOW_GPU) ? SHOW_GPU
+            : (cmd == IDM_SHOW_SYS) ? SHOW_SYS : SHOW_BAT;
+        // 至少留一项，不然窗口变成一条空条
+        if ((m_showMask & ~bit) == 0)
+            break;
+        m_showMask ^= bit;
+        needRelayout = true;
+        break;
+    }
+    case IDM_INTERVAL_1S: m_intervalMs = 1000; break;
+    case IDM_INTERVAL_2S: m_intervalMs = 2000; break;
+    case IDM_INTERVAL_5S: m_intervalMs = 5000; break;
     case IDM_AUTOSTART:
         SetAutoStart(!IsAutoStartEnabled());
         break;
+    case IDM_ABOUT:
+        ShowAbout();
+        return;
     case IDM_EXIT:
         RemoveTray();
         ::PostQuitMessage(0);
         return;
     default:
         return;
+    }
+
+    SaveConfig();
+    if (needRelayout)
+    {
+        m_w = CalcWidth();
+        m_lastWidth = -1;      // 强制 DockOnce 重新定位
+        DockOnce();
     }
     UpdateLayered();
 }

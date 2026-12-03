@@ -36,6 +36,7 @@
 #endif
 #ifndef _AFX_NO_AFXCMN_SUPPORT
 #include <afxcmn.h>
+#include <afxmt.h>      // CCriticalSection / CSingleLock（采样线程与 UI 线程同步）
 #endif
 
 #include <windows.h>

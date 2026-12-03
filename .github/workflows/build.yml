@@ -1,0 +1,54 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    # 需要 Windows + MSVC + MFC，只能跑在 Windows runner 上
+    runs-on: windows-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      # 本地开发用的是 VS 2026 的 v145 工具集，而 runner 上是 VS 2022 的 v143。
+      # 这里显式覆盖，否则会因为找不到 v145 的 targets 直接失败。
+      # 同时确认 MFC 静态库是否在位（工程用 UseOfMfc=Static，不要 MFC DLL）。
+      - name: 检查工具链
+        shell: pwsh
+        run: |
+          Write-Host "MSBuild: $((Get-Command msbuild).Source)"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            & $vswhere -latest -products * -property installationPath
+            & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.ATLMFC -property installationPath
+            if ($LASTEXITCODE -ne 0 -or -not $?) {
+              Write-Warning "未检测到 MFC 组件，构建可能失败"
+            }
+          }
+
+      - name: 构建 Release x64
+        run: >
+          msbuild TrafficBar.vcxproj
+          /p:Configuration=Release
+          /p:Platform=x64
+          /p:PlatformToolset=v143
+          /m
+          /v:minimal
+          /nologo
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrafficBar-x64
+          path: |
+            Bin/x64/Release/TrafficBar.exe
+          if-no-files-found: error

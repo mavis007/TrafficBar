@@ -1,4 +1,4 @@
-# TrafficBar
+﻿# TrafficBar
 
 **让网速、CPU/GPU 温度功耗、电池状态直接显示在 Windows 11 任务栏上。**
 

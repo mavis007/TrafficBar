@@ -77,31 +77,3 @@ double CBatterySampler::SystemPowerW() const
         return -1.0;
     return m_rateMw / 1000.0;
 }
-
-/// 电池的一句话状态：无电池 / AC / 充电xxW / 满 / 78%。
-/// 当前主界面用的是「剩余续航」而不是这个文本，这里保留给需要简短状态的场景。
-CString CBatterySampler::StatusText() const
-{
-    CString s;
-    if (!m_hasBattery)
-    {
-        s = m_powerOnline ? _T("AC") : _T("--");
-        return s;
-    }
-    if (m_powerOnline)
-    {
-        // 接着电：充电中显示充电功率，充满显示"满"
-        if (m_rateMw < 0 && m_rateMw > -100000)
-            s.Format(_T("充电%.0fW"), -m_rateMw / 1000.0);
-        else if (m_batteryPercent >= 100)
-            s = _T("满");
-        else
-            s = _T("AC");
-        return s;
-    }
-    if (m_batteryPercent >= 0)
-        s.Format(_T("%d%%"), m_batteryPercent);
-    else
-        s = _T("电池");
-    return s;
-}

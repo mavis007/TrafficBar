@@ -20,5 +20,10 @@
 #pragma once
 
 #define IDI_TRAFFICBAR 101
+
+// 版本号（关于对话框和 Release 共用）
+#define VER_MAJOR 1
+#define VER_MINOR 0
+#define VER_PATCH 5
 #define IDS_APP_TITLE 102
 #define IDD_TASKBAR_DLG 103
