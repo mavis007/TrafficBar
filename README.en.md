@@ -1,4 +1,4 @@
-# TrafficBar
+﻿# TrafficBar
 
 **Network speed, CPU/GPU temperature & power, and battery status — right on your Windows 11 taskbar.**
 
