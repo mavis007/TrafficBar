@@ -55,7 +55,13 @@
 
 - Windows 11（Win10 理论上可用，未验证）
 - **需要管理员权限**：嵌入任务栏和读取硬件传感器都需要
-- 无需安装 .NET 运行时以外的依赖（.NET Framework 4.7.2 系统自带）
+- **需要安装 PawnIO 驱动**：LibreHardwareMonitor 0.9.5 起改用 PawnIO 读 MSR，
+  它的发布包里不含驱动，必须单独安装，否则温度和功耗读不出来（只显示 `--`）
+  ```
+  winget install -e --id namazso.PawnIO
+  ```
+  或从 [PawnIO.Setup Releases](https://github.com/namazso/PawnIO.Setup/releases) 下载安装包
+- 无需额外安装 .NET 运行时（.NET Framework 4.7.2 系统自带）
 
 ---
 
@@ -146,10 +152,27 @@ icacls "." /setintegritylevel Medium /T /C
 
 ### 2. 温度/功耗显示 `--`
 
+**最常见的原因是没装 PawnIO 驱动。** 检查一下：
+
+```bat
+sc query PawnIO
+```
+
+提示「指定的服务未安装」就是缺驱动，装它：
+
+```bat
+winget install -e --id namazso.PawnIO
+```
+
+装完重启程序即可。缺驱动时的特征是：日志里 `HW cpu=0.0C/0.0W gpu=-1.0C/-1.0W`，
+采集不会报错但读数是 0 —— 因为 LibreHardwareMonitor 拿不到 MSR 访问权限。
+
+其他可能：
+
 - 确认 `bin\` 里的 DLL 没被杀毒软件删掉（`RAMSPDToolkit-NDD.dll`、
   `DiskInfoToolkit.dll` 这类读硬件的组件容易被误判）。被删的话把整个目录加白名单，
   再从仓库重新取。
-- 看一下同目录的 `debug.log`，里面会记录硬件模块初始化失败的具体原因。
+- 看一下同目录的 `debug.log`，里面会记录硬件模块初始化失败的具体原因和硬件读数。
 
 ### 3. 整机功耗显示 `--`
 

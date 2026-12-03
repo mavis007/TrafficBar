@@ -1,4 +1,4 @@
-# TrafficBar
+﻿# TrafficBar
 
 **Network speed, CPU/GPU temperature & power, and battery status — right on your Windows 11 taskbar.**
 
@@ -61,6 +61,12 @@ The details live in the source comments — search for 「踩过」 or 「坑」
 
 - Windows 11 (Windows 10 probably works, untested)
 - **Administrator privileges** — required both for taskbar embedding and sensor access
+- **PawnIO driver required**: LibreHardwareMonitor 0.9.5+ uses PawnIO for MSR access and
+  does not ship the driver. Without it, temperature and power read as `--`.
+  ```
+  winget install -e --id namazso.PawnIO
+  ```
+  or grab the installer from [PawnIO.Setup Releases](https://github.com/namazso/PawnIO.Setup/releases)
 - No extra runtime needed beyond .NET Framework 4.7.2 (bundled with Windows)
 
 ---
@@ -154,9 +160,28 @@ Best cure is to keep the app off synced folders, or repair the label at startup 
 
 ### Temperature/power shows `--`
 
+**The most common cause is a missing PawnIO driver.** Check with:
+
+```bat
+sc query PawnIO
+```
+
+If it reports the service is not installed, install it:
+
+```bat
+winget install -e --id namazso.PawnIO
+```
+
+Then restart the app. Symptom of a missing driver: `HW cpu=0.0C/0.0W gpu=-1.0C/-1.0W`
+in the log — no error is raised, but the values are zero because
+LibreHardwareMonitor can't get MSR access.
+
+Other possibilities:
+
 - Make sure the DLLs in `bin\` weren't quarantined by antivirus
   (`RAMSPDToolkit-NDD.dll` and `DiskInfoToolkit.dll` are commonly flagged).
-- Check `debug.log` next to the executable — hardware init failures are logged there.
+- Check `debug.log` next to the executable — hardware init failures and sensor readings
+  are logged there.
 
 ### Total power shows `--`
 

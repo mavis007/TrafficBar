@@ -20,6 +20,8 @@
 #include "stdafx.h"
 #include "HardwareSampler.h"
 
+#include <winsvc.h>   // OpenSCManager / OpenService：检测 PawnIO 驱动
+
 CHardwareSampler::~CHardwareSampler()
 {
     Shutdown();
@@ -33,6 +35,25 @@ CHardwareSampler::~CHardwareSampler()
 ///   · 失败时不会抛异常，而是返回空指针，真正原因要用 GetErrorMessage 取；
 ///   · 缺 .NET 程序集时这里会静默失败，日志里记的就是那句「未能加载
 ///     文件或程序集 XXX」，据此补齐 bin\ 里的 DLL 即可。
+/// 检测 PawnIO 内核驱动是否已安装。
+///
+/// LibreHardwareMonitor 0.9.5 起改用 PawnIO 读 MSR（不再自带 WinRing0），
+/// 而它的发布包里**不含驱动安装程序**。缺这个驱动时采集不会报错，
+/// 只会静默返回 0 —— 现象就是「温度功耗全是 0 或 --」，极难排查。
+/// 所以启动时主动查一下，缺了就在日志里写清楚。
+static bool IsPawnIODriverPresent()
+{
+    SC_HANDLE scm = ::OpenSCManager(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (scm == nullptr)
+        return false;
+    SC_HANDLE svc = ::OpenService(scm, _T("PawnIO"), SERVICE_QUERY_STATUS);
+    const bool present = (svc != nullptr);
+    if (svc != nullptr)
+        ::CloseServiceHandle(svc);
+    ::CloseServiceHandle(scm);
+    return present;
+}
+
 void CHardwareSampler::Init()
 {
     // 强制从 exe 所在目录加载，别被 PATH 里同名 DLL 顶掉
@@ -86,7 +107,17 @@ void CHardwareSampler::Init()
     m_inst->SetCpuEnable(true);
     m_inst->SetGpuEnable(true);
     m_available = true;
-    LogLine(L"CHardwareSampler 初始化成功");
+
+    if (!IsPawnIODriverPresent())
+    {
+        m_lastError = _T("未检测到 PawnIO 驱动：温度/功耗会读取失败。")
+            _T("请执行 winget install -e --id namazso.PawnIO 后重启本程序");
+        LogLine(m_lastError);
+    }
+    else
+    {
+        LogLine(_T("CHardwareSampler 初始化成功（PawnIO 驱动已就绪）"));
+    }
 }
 
 /// 拉一次数据。GetHardwareInfo 内部会遍历所有传感器并刷新值，
@@ -101,6 +132,13 @@ void CHardwareSampler::Sample()
     m_cpuPower = m_inst->CpuPower();
     m_gpuTemp = m_inst->GpuTemperature();
     m_gpuPower = m_inst->GpuPower();
+
+    // 读数 <= 0 视为无效：缺驱动时 LHM 会静默返回 0，
+    // 显示成 "0°C / 0W" 会让人以为正常，统一按无效处理显示 "--"
+    if (m_cpuTemp <= 0.0f) m_cpuTemp = -1.0f;
+    if (m_cpuPower <= 0.0f) m_cpuPower = -1.0f;
+    if (m_gpuTemp <= 0.0f) m_gpuTemp = -1.0f;
+    if (m_gpuPower <= 0.0f) m_gpuPower = -1.0f;
 
     // 每 30 次采样（约 30 秒）记一行，方便用户反馈「某个平台读不到传感器」时定位：
     // 四项全是 -1 说明整轮采集失败；只有 GPU 项是 -1 说明只有显卡没识别到。
