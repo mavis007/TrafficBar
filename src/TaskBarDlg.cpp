@@ -30,14 +30,8 @@
 #define IDM_INTERVAL_1S  40201
 #define IDM_INTERVAL_2S  40202
 #define IDM_INTERVAL_5S  40203
-#define IDM_FONT_SMALL   40301
-#define IDM_FONT_MEDIUM  40302
-#define IDM_FONT_LARGE   40303
-#define IDM_FONT_XLARGE  40304
-#define IDM_GAP_TIGHT    40401
-#define IDM_GAP_NORMAL   40402
-#define IDM_GAP_LOOSE    40403
-#define IDM_GAP_XLOOSE   40404
+#define IDM_FONT_SIZE    40301
+#define IDM_GAP_SET      40401
 #define IDM_AUTOSTART    40020
 #define IDM_ABOUT        40030
 #define IDM_EXIT         40010
@@ -249,25 +243,69 @@ static CString FormatPowerNum(double power)
     return s;
 }
 
-/// 字号档位：标签 / 数值 / 网速的字高（直接传给 CreateFont 的负值部分）
-struct FontScale
+// 字号与间距都允许用户手填，这里只定义合法范围
+static const int kFontSizeMin = 8;
+static const int kFontSizeMax = 24;
+static const int kRowGapMin = -12;
+static const int kRowGapMax = 20;
+
+static int ClampInt(int v, int lo, int hi)
 {
-    int label;
-    int value;
-    int net;
-};
+    return (v < lo) ? lo : (v > hi ? hi : v);
+}
 
-static const FontScale kFontScales[] = {
-    {  9, 12, 11 },   // 小
-    { 10, 14, 13 },   // 中（默认，也是长期使用的观感基准）
-    { 11, 16, 15 },   // 大
-    { 13, 18, 17 },   // 特大
-};
-static const int kFontScaleCount = static_cast<int>(sizeof(kFontScales) / sizeof(kFontScales[0]));
+// ---------------------------------------------------------------------------
+// CInputDlg —— 数值输入对话框
+// ---------------------------------------------------------------------------
+/// 让用户手填一个整数值（字体大小、行间距都用它）。
+/// 复用资源里的 IDD_INPUT_DLG，不必为每种用途单独建模板。
+class CInputDlg : public CDialogEx
+{
+public:
+    CInputDlg(CWnd* parent, LPCTSTR caption, LPCTSTR prompt, int value)
+        : CDialogEx(IDD_INPUT_DLG, parent)
+        , m_caption(caption)
+        , m_prompt(prompt)
+        , m_value(value)
+    {
+    }
 
-/// 两排额外间距的档位（像素）
-static const int kRowGaps[] = { -2, 0, 4, 8 };
-static const int kRowGapCount = static_cast<int>(sizeof(kRowGaps) / sizeof(kRowGaps[0]));
+    int m_value;
+
+protected:
+    BOOL OnInitDialog() override
+    {
+        CDialogEx::OnInitDialog();
+        SetWindowText(m_caption);
+        SetDlgItemText(IDC_INPUT_LABEL, m_prompt);
+
+        CString v;
+        v.Format(_T("%d"), m_value);
+        SetDlgItemText(IDC_INPUT_EDIT, v);
+
+        // 打开就把原值选中，用户直接输入即可覆盖
+        if (CEdit* edit = static_cast<CEdit*>(GetDlgItem(IDC_INPUT_EDIT)))
+        {
+            edit->SetSel(0, -1);
+            edit->SetFocus();
+        }
+        return FALSE;   // 焦点已经手动设过，不再让框架重设
+    }
+
+    void OnOK() override
+    {
+        CString s;
+        GetDlgItemText(IDC_INPUT_EDIT, s);
+        s.Trim();
+        if (!s.IsEmpty())
+            m_value = _ttoi(s);
+        CDialogEx::OnOK();
+    }
+
+private:
+    CString m_caption;
+    CString m_prompt;
+};
 
 // ---------------------------------------------------------------------------
 // CTaskBarDlg
@@ -347,7 +385,7 @@ void CTaskBarDlg::LoadConfig()
     const CString& ini = ConfigPath();
     m_showMask = ::GetPrivateProfileIntW(L"display", L"ShowMask", SHOW_DEFAULT, ini);
     m_intervalMs = ::GetPrivateProfileIntW(L"display", L"IntervalMs", 1000, ini);
-    m_fontIndex = ::GetPrivateProfileIntW(L"display", L"FontSize", 1, ini);
+    m_valueFontSize = ::GetPrivateProfileIntW(L"display", L"FontSize", 14, ini);
     m_rowGap = ::GetPrivateProfileIntW(L"display", L"RowGap", 0, ini);
 
     if (m_showMask == 0 || (m_showMask & SHOW_ALL) == 0)
@@ -357,11 +395,9 @@ void CTaskBarDlg::LoadConfig()
     if (m_intervalMs < 250) m_intervalMs = 250;
     if (m_intervalMs > 10000) m_intervalMs = 10000;
 
-    if (m_fontIndex < 0 || m_fontIndex >= kFontScaleCount)
-        m_fontIndex = 1;
-    // 行间距夹到允许的档位区间内，超出范围会让文字跑出窗口
-    if (m_rowGap < kRowGaps[0]) m_rowGap = kRowGaps[0];
-    if (m_rowGap > kRowGaps[kRowGapCount - 1]) m_rowGap = kRowGaps[kRowGapCount - 1];
+    // 手填数值，夹到合法区间内：字号太小看不清，行间距太大文字会跑出窗口
+    m_valueFontSize = ClampInt(m_valueFontSize, kFontSizeMin, kFontSizeMax);
+    m_rowGap = ClampInt(m_rowGap, kRowGapMin, kRowGapMax);
 }
 
 void CTaskBarDlg::SaveConfig()
@@ -372,7 +408,7 @@ void CTaskBarDlg::SaveConfig()
     ::WritePrivateProfileStringW(L"display", L"ShowMask", v, ini);
     v.Format(_T("%u"), m_intervalMs);
     ::WritePrivateProfileStringW(L"display", L"IntervalMs", v, ini);
-    v.Format(_T("%d"), m_fontIndex);
+    v.Format(_T("%d"), m_valueFontSize);
     ::WritePrivateProfileStringW(L"display", L"FontSize", v, ini);
     v.Format(_T("%d"), m_rowGap);
     ::WritePrivateProfileStringW(L"display", L"RowGap", v, ini);
@@ -499,11 +535,9 @@ void CTaskBarDlg::StopSampler()
 /// 表现为「100 WGPU」这种串列。
 CTaskBarDlg::ColumnWidths CTaskBarDlg::GetColumnWidths() const
 {
-    const int idx = (m_fontIndex < 0) ? 0 : (m_fontIndex >= kFontScaleCount ? kFontScaleCount - 1 : m_fontIndex);
-    const FontScale& s = kFontScales[idx];
-
-    const double kl = s.label / 10.0;   // 标签字号系数（中档 = 1.0）
-    const double kv = s.value / 14.0;   // 数值字号系数（中档 = 1.0）
+    const int vs = ClampInt(m_valueFontSize, kFontSizeMin, kFontSizeMax);
+    const double kv = vs / 14.0;          // 数值字号系数（14px 为基准）
+    const double kl = (vs * 0.72) / 10.0; // 标签按数值的 72% 走，10px 为基准
 
     const int labelPart = static_cast<int>(26 * kl);
     // 数值最宽是 3 位数（如 108）再跟一个单位字母，再加 3px 间隙。
@@ -521,8 +555,8 @@ CTaskBarDlg::ColumnWidths CTaskBarDlg::GetColumnWidths() const
 /// 标签区宽度（随标签字号缩放，和 GetColumnWidths 保持同一套系数）
 int CTaskBarDlg::GetLabelWidth() const
 {
-    const int idx = (m_fontIndex < 0) ? 0 : (m_fontIndex >= kFontScaleCount ? kFontScaleCount - 1 : m_fontIndex);
-    return static_cast<int>(26 * kFontScales[idx].label / 10.0);
+    const double labelSize = ClampInt(m_valueFontSize, kFontSizeMin, kFontSizeMax) * 0.72;
+    return static_cast<int>(26 * labelSize / 10.0);
 }
 
 /// 按启用的显示项算窗口宽度。
@@ -549,16 +583,18 @@ void CTaskBarDlg::RebuildFonts()
     if (m_fontNet.GetSafeHandle() != nullptr)
         m_fontNet.DeleteObject();
 
-    const int idx = (m_fontIndex < 0) ? 0 : (m_fontIndex >= kFontScaleCount ? kFontScaleCount - 1 : m_fontIndex);
-    const FontScale& s = kFontScales[idx];
+    // 用户只填数值字号，标签取 72%、网速取 93%，保持原来的观感比例
+    const int vs = ClampInt(m_valueFontSize, kFontSizeMin, kFontSizeMax);
+    const int ls = static_cast<int>(vs * 0.72 + 0.5);
+    const int ns = static_cast<int>(vs * 0.93 + 0.5);
 
-    m_fontLabel.CreateFont(-s.label, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+    m_fontLabel.CreateFont(-ls, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
         ANTIALIASED_QUALITY, VARIABLE_PITCH | FF_SWISS, _T("Microsoft YaHei UI"));
-    m_fontValue.CreateFont(-s.value, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+    m_fontValue.CreateFont(-vs, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
         ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, _T("Consolas"));
-    m_fontNet.CreateFont(-s.net, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+    m_fontNet.CreateFont(-ns, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
         ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, _T("Consolas"));
 }
@@ -1032,30 +1068,14 @@ void CTaskBarDlg::ShowTrayMenu(CPoint pt)
         : (m_intervalMs >= 2000) ? IDM_INTERVAL_2S : IDM_INTERVAL_1S;
     intervalMenu.CheckMenuRadioItem(IDM_INTERVAL_1S, IDM_INTERVAL_5S, curInterval, MF_BYCOMMAND);
 
-    // 字体大小
-    CMenu fontMenu;
-    fontMenu.CreatePopupMenu();
-    fontMenu.AppendMenu(MF_STRING, IDM_FONT_SMALL, _T("小"));
-    fontMenu.AppendMenu(MF_STRING, IDM_FONT_MEDIUM, _T("中"));
-    fontMenu.AppendMenu(MF_STRING, IDM_FONT_LARGE, _T("大"));
-    fontMenu.AppendMenu(MF_STRING, IDM_FONT_XLARGE, _T("特大"));
-    fontMenu.CheckMenuRadioItem(IDM_FONT_SMALL, IDM_FONT_XLARGE,
-        IDM_FONT_SMALL + m_fontIndex, MF_BYCOMMAND);
-
-    // 行间距
-    CMenu gapMenu;
-    gapMenu.CreatePopupMenu();
-    gapMenu.AppendMenu(MF_STRING, IDM_GAP_TIGHT, _T("紧凑"));
-    gapMenu.AppendMenu(MF_STRING, IDM_GAP_NORMAL, _T("标准"));
-    gapMenu.AppendMenu(MF_STRING, IDM_GAP_LOOSE, _T("宽松"));
-    gapMenu.AppendMenu(MF_STRING, IDM_GAP_XLOOSE, _T("更宽松"));
-    gapMenu.CheckMenuRadioItem(IDM_GAP_TIGHT, IDM_GAP_XLOOSE,
-        IDM_GAP_TIGHT + (m_rowGap - kRowGaps[0]) / 4, MF_BYCOMMAND);
+    CString fontLabel, gapLabel;
+    fontLabel.Format(_T("字体大小... (%d)"), m_valueFontSize);
+    gapLabel.Format(_T("行间距... (%d)"), m_rowGap);
 
     menu.AppendMenu(MF_POPUP, reinterpret_cast<UINT_PTR>(showMenu.GetSafeHmenu()), _T("显示项"));
     menu.AppendMenu(MF_POPUP, reinterpret_cast<UINT_PTR>(intervalMenu.GetSafeHmenu()), _T("刷新间隔"));
-    menu.AppendMenu(MF_POPUP, reinterpret_cast<UINT_PTR>(fontMenu.GetSafeHmenu()), _T("字体大小"));
-    menu.AppendMenu(MF_POPUP, reinterpret_cast<UINT_PTR>(gapMenu.GetSafeHmenu()), _T("行间距"));
+    menu.AppendMenu(MF_STRING, IDM_FONT_SIZE, fontLabel);
+    menu.AppendMenu(MF_STRING, IDM_GAP_SET, gapLabel);
     menu.AppendMenu(MF_SEPARATOR);
     menu.AppendMenu(MF_STRING, IDM_AUTOSTART, _T("开机自启动"));
     menu.CheckMenuItem(IDM_AUTOSTART, IsAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED);
@@ -1070,8 +1090,6 @@ void CTaskBarDlg::ShowTrayMenu(CPoint pt)
     menu.Detach();
     showMenu.Detach();
     intervalMenu.Detach();
-    fontMenu.Detach();
-    gapMenu.Detach();
 
     bool needRelayout = false;
     switch (cmd)
@@ -1096,14 +1114,33 @@ void CTaskBarDlg::ShowTrayMenu(CPoint pt)
     case IDM_INTERVAL_1S: m_intervalMs = 1000; break;
     case IDM_INTERVAL_2S: m_intervalMs = 2000; break;
     case IDM_INTERVAL_5S: m_intervalMs = 5000; break;
-    case IDM_FONT_SMALL:  m_fontIndex = 0; RebuildFonts(); needRelayout = true; break;
-    case IDM_FONT_MEDIUM: m_fontIndex = 1; RebuildFonts(); needRelayout = true; break;
-    case IDM_FONT_LARGE:  m_fontIndex = 2; RebuildFonts(); needRelayout = true; break;
-    case IDM_FONT_XLARGE: m_fontIndex = 3; RebuildFonts(); needRelayout = true; break;
-    case IDM_GAP_TIGHT:  m_rowGap = kRowGaps[0]; needRelayout = true; break;
-    case IDM_GAP_NORMAL: m_rowGap = kRowGaps[1]; needRelayout = true; break;
-    case IDM_GAP_LOOSE:  m_rowGap = kRowGaps[2]; needRelayout = true; break;
-    case IDM_GAP_XLOOSE: m_rowGap = kRowGaps[3]; needRelayout = true; break;
+    case IDM_FONT_SIZE:
+    {
+        CString prompt;
+        prompt.Format(_T("数值字号（%d-%d，当前 %d）\n标签取 72%%、网速取 93%% 自动跟随"),
+            kFontSizeMin, kFontSizeMax, m_valueFontSize);
+        CInputDlg dlg(this, _T("字体大小"), prompt, m_valueFontSize);
+        if (dlg.DoModal() == IDOK)
+        {
+            m_valueFontSize = ClampInt(dlg.m_value, kFontSizeMin, kFontSizeMax);
+            RebuildFonts();
+            needRelayout = true;
+        }
+        break;
+    }
+    case IDM_GAP_SET:
+    {
+        CString prompt;
+        prompt.Format(_T("两排间距像素（%d 到 %d，当前 %d）\n0 为标准，负数更紧凑，正数拉开"),
+            kRowGapMin, kRowGapMax, m_rowGap);
+        CInputDlg dlg(this, _T("行间距"), prompt, m_rowGap);
+        if (dlg.DoModal() == IDOK)
+        {
+            m_rowGap = ClampInt(dlg.m_value, kRowGapMin, kRowGapMax);
+            needRelayout = true;
+        }
+        break;
+    }
     case IDM_AUTOSTART:
         SetAutoStart(!IsAutoStartEnabled());
         break;

@@ -154,7 +154,7 @@ private:
 
     UINT m_showMask{ SHOW_DEFAULT };   ///< 启用哪些显示项
     UINT m_intervalMs{ 1000 };         ///< 采样间隔
-    int m_fontIndex{ 1 };              ///< 字号档位：0=小 1=中 2=大 3=特大
+    int m_valueFontSize{ 14 };         ///< 数值字号（像素），标签和网速按比例推算
     int m_rowGap{ 0 };                 ///< 两排额外间距（像素），正数拉开、负数靠近
 
     bool m_dark{ true };
