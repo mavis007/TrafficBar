@@ -102,6 +102,16 @@ void CHardwareSampler::Sample()
     m_gpuTemp = m_inst->GpuTemperature();
     m_gpuPower = m_inst->GpuPower();
 
+    // 每 30 次采样（约 30 秒）记一行，方便用户反馈「某个平台读不到传感器」时定位：
+    // 四项全是 -1 说明整轮采集失败；只有 GPU 项是 -1 说明只有显卡没识别到。
+    static int tick = 0;
+    if ((tick++ % 30) == 0)
+    {
+        CString msg;
+        msg.Format(_T("HW cpu=%.1fC/%.1fW gpu=%.1fC/%.1fW"),
+            m_cpuTemp, m_cpuPower, m_gpuTemp, m_gpuPower);
+        LogLine(msg);
+    }
 }
 
 
