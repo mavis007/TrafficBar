@@ -1,0 +1,185 @@
+# TrafficBar
+
+**Network speed, CPU/GPU temperature & power, and battery status — right on your Windows 11 taskbar.**
+
+A lightweight C++/MFC taskbar monitoring strip. Transparent background with per-pixel
+antialiasing, docked to the left of the system tray. Built specifically for Windows 11's
+XAML-composited taskbar, no WebView2 involved, ~60–80 MB memory footprint.
+
+English | [中文](README.md)
+
+![Screenshot](docs/screenshot.png)
+
+```
+↑7K/s     CPU 37W    GPU 22W    59W (total)
+↓14K/s    CPU 53°C   GPU 41°C   BAT AC
+```
+
+---
+
+## Why this exists
+
+Plenty of taskbar monitors on Windows 11 either freeze at a stale value or fail to
+show anything at all. The root cause is that **the Windows 11 taskbar is composited
+with XAML (`Windows.UI.Composition`)**. A plain GDI window can `SetParent` to
+`Shell_TrayWnd` successfully, `WM_PAINT` fires as usual, and yet nothing appears on
+screen — the content is buried under the XAML layer.
+
+This project verified and documented every trap along the way:
+
+- `WS_EX_LAYERED` is mandatory, otherwise the window gets swallowed;
+- color-key transparency leaves a magenta fringe around antialiased text — switched to
+  `UpdateLayeredWindow` with per-pixel alpha;
+- the repositioning test must compare the tray area's **width**, not its left edge —
+  using the left edge creates a feedback loop where the window chases itself;
+- `CDialogEx::Create` already triggers `OnInitDialog` internally, so the window must
+  never be repositioned afterwards.
+
+The details live in the source comments — search for 「踩过」 or 「坑」.
+
+---
+
+## Features
+
+| Item | Notes |
+|---|---|
+| Upload / download speed | Auto scaling K/M/G, filters WFP/QoS/virtual adapters to avoid double counting |
+| CPU power / temperature | From LibreHardwareMonitor via MSR |
+| GPU power / temperature | NVIDIA / AMD / Intel |
+| Total power draw | Battery discharge rate when unplugged; CPU+GPU sum as an approximation when charging |
+| Battery | `AC` when plugged in, remaining runtime (e.g. `2h15`) otherwise |
+
+- Temperature color scale: orange at `≥70°C`, red at `≥85°C`
+- Per-pixel transparent background — the real taskbar color and wallpaper show through
+  (adapts to light/dark theme automatically)
+- Tray icon context menu: autostart toggle, exit
+- Single instance
+
+---
+
+## Requirements
+
+- Windows 11 (Windows 10 probably works, untested)
+- **Administrator privileges** — required both for taskbar embedding and sensor access
+- No extra runtime needed beyond .NET Framework 4.7.2 (bundled with Windows)
+
+---
+
+## Quick start
+
+`dist/` contains a ready-to-run build:
+
+```
+dist/
+├── TrafficBar.exe
+├── TrafficBar.exe.config
+└── bin/                    ← 24 dependency DLLs, don't delete
+```
+
+Double-click `TrafficBar.exe` (one UAC prompt).
+
+The tray icon may be tucked into the `^` overflow area — to pin it:
+**Settings → Personalization → Taskbar → Other system tray icons → enable TrafficBar**.
+
+### Autostart without UAC prompts
+
+A scheduled task is the clean way — it starts at logon with no confirmation:
+
+```bat
+schtasks /Create /TN "TrafficBar" /TR "\"full\path\to\TrafficBar.exe\"" /SC ONLOGON /RL HIGHEST /F
+```
+
+---
+
+## Building from source
+
+Requires **Visual Studio 2022/2026** with the Desktop C++ workload and **MFC**.
+
+1. Open `TrafficBar.vcxproj`
+2. Select `Release | x64` and build
+3. Output lands in `Bin\x64\Release\`
+
+Before publishing, replace `<YOUR NAME>` in the copyright headers under `src/`
+(GPL requires the author be identified).
+
+---
+
+## Project layout
+
+```
+src/                     source
+├── TrafficBar.cpp/h     entry point: single instance, dependency dir, main window
+├── TaskBarDlg.cpp/h     the core: docking, per-pixel alpha drawing, reposition debounce, tray
+├── NetSampler.cpp/h     network sampling (GetIfTable2, 64-bit counters)
+├── BatterySampler.cpp/h battery state, charge/discharge power, runtime
+└── HardwareSampler.cpp/h CPU/GPU temp & power (loads OpenHardwareMonitorApi)
+res/trafficbar.ico       app and tray icon
+docs/screenshot.png      screenshot
+dist/                    prebuilt binaries
+```
+
+### Why dependencies live in `bin/`
+
+The app needs 24 DLLs; flattening them into the main folder is messy, so the layout is
+"executable + dependency folder". Two things are required, and both are mandatory:
+
+1. **Native DLLs** — call `SetDllDirectory("<exe dir>\bin")` at process start
+2. **Managed assemblies** — `LibreHardwareMonitorLib` and friends ignore the native
+   search path; you must add `<probing privatePath="bin"/>` to `TrafficBar.exe.config`
+
+---
+
+## Troubleshooting
+
+### Nothing shows on the taskbar
+
+Check whether the executable has been tagged with a low integrity label:
+
+```bat
+icacls "TrafficBar.exe" | findstr /i Mandatory
+```
+
+If it prints `Mandatory Label\Low Mandatory Level`, the file was tagged —
+**cloud sync clients such as OneDrive will do this**. The resulting process runs at low
+integrity and `SetParent` is refused with `err=5`.
+
+Fix:
+
+```bat
+icacls "." /setintegritylevel Medium /T /C
+```
+
+Best cure is to keep the app off synced folders, or repair the label at startup the way
+`trafficbar.bat` does.
+
+### Temperature/power shows `--`
+
+- Make sure the DLLs in `bin\` weren't quarantined by antivirus
+  (`RAMSPDToolkit-NDD.dll` and `DiskInfoToolkit.dll` are commonly flagged).
+- Check `debug.log` next to the executable — hardware init failures are logged there.
+
+### Total power shows `--`
+
+When plugged in with a full battery, the pack neither charges nor discharges, so this
+value simply isn't measurable. Expected behavior.
+
+---
+
+## Third-party components
+
+| Component | License | Purpose |
+|---|---|---|
+| [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) | MPL-2.0 | CPU/GPU temperature and power sensors |
+| [OpenHardwareMonitorApi](https://github.com/zhongyang219/TrafficMonitor) | GPL-3.0 | C++ wrapper around LibreHardwareMonitor (from the TrafficMonitor project; power-reset bug fixed) |
+
+The DLLs under `bin/` are runtime redistributables of the components above.
+
+---
+
+## License
+
+[GPL-3.0](LICENSE)
+
+This program is free software: you can redistribute it and/or modify it under the terms
+of the GNU General Public License as published by the Free Software Foundation, either
+version 3 of the License, or (at your option) any later version. No warranty.

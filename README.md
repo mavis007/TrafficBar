@@ -1,0 +1,176 @@
+# TrafficBar
+
+**让网速、CPU/GPU 温度功耗、电池状态直接显示在 Windows 11 任务栏上。**
+
+一个用 C++/MFC 写的轻量任务栏监控条，透明背景、逐像素抗锯齿，直接贴在任务栏托盘区左侧。
+为 Win11 的 XAML 任务栏专门做了适配，不依赖 WebView2，内存占用约 60～80 MB。
+
+[English](README.en.md) | 中文
+
+![截图](docs/screenshot.png)
+
+```
+↑7K/s     CPU 37W    GPU 22W    整机 59W
+↓14K/s    CPU 53°C   GPU 41°C   电池 AC
+```
+
+---
+
+## 为什么会有这个项目
+
+市面上不少任务栏监控工具在 Win11 上会「显示正常但不刷新」或者干脆显示不出来，
+根本原因是 **Win11 的任务栏变成了 XAML 合成（Windows.UI.Composition）**：
+普通 GDI 窗口即使 `SetParent` 到 `Shell_TrayWnd` 成功了，`WM_PAINT` 也照常触发，
+但屏幕上什么都看不到 —— 内容被 XAML 层盖住了。
+
+这个项目把踩过的坑都验证并记录了下来，包括：
+
+- 必须加 `WS_EX_LAYERED`，否则窗口被吞；
+- 色键抠像会让文字糊一圈粉边，改用 `UpdateLayeredWindow` 做逐像素 alpha；
+- 定位判据不能用托盘区左边距（会被自己的窗口带跑，形成左右震荡），要用托盘区宽度；
+- `CDialogEx::Create` 内部已经触发过 `OnInitDialog`，之后绝不能再挪窗口。
+
+细节都写在源码注释里，搜索「踩过」「坑」可以看到。
+
+---
+
+## 功能
+
+| 显示项 | 说明 |
+|---|---|
+| 上行 / 下行网速 | 自动 K/M/G 进位，过滤 WFP/QoS/虚拟网卡避免重复计算 |
+| CPU 功耗 / 温度 | 来自 LibreHardwareMonitor，读 MSR |
+| GPU 功耗 / 温度 | 支持 NVIDIA / AMD / Intel |
+| 整机功耗 | 脱电时用电池实测放电功率；插电时用 CPU+GPU 相加近似 |
+| 电池 | 接着电显示 `AC`，脱电显示剩余续航（如 `2h15`） |
+
+- 温度色阶：`≥70°C` 转橙、`≥85°C` 转红
+- 背景逐像素透明，直接透出任务栏原本的颜色和壁纸（亮色/暗色主题自动适配）
+- 托盘图标右键菜单：开机自启动、退出
+- 单实例运行
+
+---
+
+## 系统要求
+
+- Windows 11（Win10 理论上可用，未验证）
+- **需要管理员权限**：嵌入任务栏和读取硬件传感器都需要
+- 无需安装 .NET 运行时以外的依赖（.NET Framework 4.7.2 系统自带）
+
+---
+
+## 直接使用
+
+`dist/` 目录是开箱即用的版本：
+
+```
+dist/
+├── TrafficBar.exe
+├── TrafficBar.exe.config
+└── bin/                    ← 24 个依赖 DLL，别删
+```
+
+双击 `TrafficBar.exe` 即可（会弹一次 UAC）。
+
+程序启动后是个托盘图标 + 任务栏上的监控条。托盘图标默认可能被收进「^」折叠区，
+想让它常驻：**设置 → 个性化 → 任务栏 → 其他系统托盘图标 → 打开 TrafficBar**。
+
+### 开机自启（不弹 UAC）
+
+推荐用计划任务，登录时自动启动且不需要确认：
+
+```bat
+schtasks /Create /TN "TrafficBar" /TR "\"完整路径\TrafficBar.exe\"" /SC ONLOGON /RL HIGHEST /F
+```
+
+---
+
+## 从源码编译
+
+需要 **Visual Studio 2022/2026 + 桌面 C++ 工作负载 + MFC**。
+
+1. 用 VS 打开 `TrafficBar.vcxproj`
+2. 配置选 `Release | x64`，直接生成
+3. 产物在 `Bin\x64\Release\`
+
+编译前请把 `src/*.cpp` 的版权头里 `<YOUR NAME>` 换成你自己的名字（GPL 要求标明作者）。
+
+---
+
+## 项目结构
+
+```
+src/                    源码
+├── TrafficBar.cpp/h    应用入口：单实例、依赖目录、启动主窗口
+├── TaskBarDlg.cpp/h    核心：嵌入任务栏、逐像素 alpha 绘制、定位防抖、托盘
+├── NetSampler.cpp/h    网速采样（GetIfTable2 64 位计数器差分）
+├── BatterySampler.cpp/h 电池状态、充放电功率、剩余续航
+└── HardwareSampler.cpp/h CPU/GPU 温度功耗（加载 OpenHardwareMonitorApi）
+res/trafficbar.ico      应用与托盘图标
+docs/screenshot.png     截图
+dist/                   编译好的可执行版本
+```
+
+### 依赖为什么放在 bin 子目录
+
+程序依赖 24 个 DLL，平铺在主目录太乱，所以按「程序 + 依赖文件夹」组织。
+让子目录生效有两个必要条件，缺一不可：
+
+1. **原生 DLL**：进程启动时调 `SetDllDirectory("<exe目录>\bin")`
+2. **托管程序集**：`.NET` 的 `LibreHardwareMonitorLib` 等不受原生搜索路径影响，
+   必须在 `TrafficBar.exe.config` 里写 `<probing privatePath="bin"/>`
+
+---
+
+## 已知问题
+
+### 1. 任务栏上不显示 / 启动后闪一下就没
+
+先检查 exe 有没有被贴上「低完整性」标签：
+
+```bat
+icacls "TrafficBar.exe" | findstr /i Mandatory
+```
+
+有输出（`Mandatory Label\Low Mandatory Level`）就说明被污染了 ——
+**OneDrive / Dropbox 等同步盘会给文件打这个标签**，导致进程也是低完整性，
+`SetParent` 会被拒绝（`err=5`）。
+
+修复：
+
+```bat
+icacls "." /setintegritylevel Medium /T /C
+```
+
+根治办法是别把程序放在同步盘里，或者像 `trafficbar.bat` 那样在启动前自动修一次。
+
+### 2. 温度/功耗显示 `--`
+
+- 确认 `bin\` 里的 DLL 没被杀毒软件删掉（`RAMSPDToolkit-NDD.dll`、
+  `DiskInfoToolkit.dll` 这类读硬件的组件容易被误判）。被删的话把整个目录加白名单，
+  再从仓库重新取。
+- 看一下同目录的 `debug.log`，里面会记录硬件模块初始化失败的具体原因。
+
+### 3. 整机功耗显示 `--`
+
+插电且电池充满时，电池既不放电也不充电，这个数测不到 —— 属于正常现象。
+
+---
+
+## 第三方组件
+
+| 组件 | 许可证 | 用途 |
+|---|---|---|
+| [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) | MPL-2.0 | 读取 CPU/GPU 温度与功耗 |
+| [OpenHardwareMonitorApi](https://github.com/zhongyang219/TrafficMonitor) | GPL-3.0 | LibreHardwareMonitor 的 C++ 接口封装（来自 TrafficMonitor 项目，修复了功耗复位缺失的问题） |
+
+`bin/` 下的 DLL 均为上述组件的运行时分发文件。
+
+---
+
+## 许可证
+
+[GPL-3.0](LICENSE)
+
+本程序是自由软件：你可以再分发和/或修改它，遵循自由软件基金会发布的
+GNU 通用公共许可证（第 3 版或更新版本）。本程序不提供任何担保。

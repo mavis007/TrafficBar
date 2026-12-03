@@ -1,0 +1,37 @@
+# 编译中间产物（只忽略根目录的 Bin/，不要误伤 dist/bin）
+/Bin/
+*.obj
+*.pch
+*.pdb
+*.idb
+*.ilk
+*.exp
+*.lib
+*.res
+*.tlog
+*.lastbuildstate
+*.recipe
+*.log
+
+# Visual Studio 用户配置
+.vs/
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
+*.sdf
+*.opensdf
+
+# 运行时产物
+debug.log
+
+# 系统文件
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# 以下是特意保留并提交的：
+#   dist/            编译好的可执行版本（开箱即用）
+#   dist/bin/*.dll   硬件监控组件的运行时分发文件
+#   LICENSE          GPL-3.0 全文
+#   docs/screenshot.png
