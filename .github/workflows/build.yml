@@ -19,20 +19,34 @@ jobs:
       - name: 安装 MSBuild
         uses: microsoft/setup-msbuild@v2
 
-      # 本地开发用的是 VS 2026 的 v145 工具集，而 runner 上是 VS 2022 的 v143。
-      # 这里显式覆盖，否则会因为找不到 v145 的 targets 直接失败。
-      # 同时确认 MFC 静态库是否在位（工程用 UseOfMfc=Static，不要 MFC DLL）。
-      - name: 检查工具链
+      # runner 的 VS 默认不带 MFC 组件，而本工程用 UseOfMfc=Static，
+      # 缺了会在链接阶段报 MSB8041。这里按 vswhere 找到的实例把 MFC 补上。
+      - name: 安装 MFC 组件
         shell: pwsh
         run: |
-          Write-Host "MSBuild: $((Get-Command msbuild).Source)"
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (Test-Path $vswhere) {
-            & $vswhere -latest -products * -property installationPath
-            & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.ATLMFC -property installationPath
-            if ($LASTEXITCODE -ne 0 -or -not $?) {
-              Write-Warning "未检测到 MFC 组件，构建可能失败"
-            }
+          $vsPath = & $vswhere -latest -products * -property installationPath
+          Write-Host "VS 安装路径: $vsPath"
+
+          $hasMfc = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.ATLMFC -property installationPath
+          if ($hasMfc) {
+            Write-Host "MFC 组件已存在，跳过安装"
+            exit 0
+          }
+
+          $setup = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+          Write-Host "开始安装 MFC 组件（耗时可能较长）"
+          Start-Process -FilePath $setup -Wait -ArgumentList @(
+            "modify",
+            "--installPath", "`"$vsPath`"",
+            "--add", "Microsoft.VisualStudio.Component.VC.ATLMFC",
+            "--quiet", "--norestart", "--nocache"
+          )
+          Write-Host "MFC 安装返回码: $LASTEXITCODE"
+
+          $hasMfc = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.ATLMFC -property installationPath
+          if (-not $hasMfc) {
+            throw "MFC 组件安装失败"
           }
 
       - name: 构建 Release x64
@@ -40,7 +54,6 @@ jobs:
           msbuild TrafficBar.vcxproj
           /p:Configuration=Release
           /p:Platform=x64
-          /p:PlatformToolset=v143
           /m
           /v:minimal
           /nologo
@@ -49,6 +62,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: TrafficBar-x64
-          path: |
-            Bin/x64/Release/TrafficBar.exe
+          path: Bin/x64/Release/TrafficBar.exe
           if-no-files-found: error
