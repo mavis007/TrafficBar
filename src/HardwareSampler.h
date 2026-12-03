@@ -72,6 +72,9 @@ public:
     const CString& LastError() const { return m_lastError; }
 
 private:
+    /// 检测到 PawnIO 缺失时，用随包的 PawnIO.sys 自动安装驱动
+    bool TryInstallPawnIODriver();
+
     typedef std::shared_ptr<OHM::IMonitor>(__cdecl* FnCreate)();
     typedef std::wstring(__cdecl* FnError)();
 

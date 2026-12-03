@@ -54,6 +54,146 @@ static bool IsPawnIODriverPresent()
     return present;
 }
 
+/// 取 exe 所在目录（带尾部反斜杠）
+static CString ExeDirectory()
+{
+    TCHAR path[MAX_PATH]{};
+    ::GetModuleFileName(nullptr, path, MAX_PATH);
+    CString dir(path);
+    const int slash = dir.ReverseFind(_T('\\'));
+    return (slash > 0) ? dir.Left(slash + 1) : dir;
+}
+
+/// 安装 PawnIO 驱动（绿色方式，不需要运行官方安装程序）。
+///
+/// 复刻官方安装程序做的那三件事，缺一不可：
+///   1. 把 PawnIO.sys 放到固定位置 —— 服务路径写死在注册表里，程序目录被移动就失效；
+///   2. 注册内核驱动服务并启动 —— 驱动加载后才会创建设备 \Device\PawnIO；
+///   3. 写 Uninstall\PawnIO 的 DisplayVersion —— LHM 就是靠读这个键判断"已安装"的。
+///
+/// 必须使用带 WHQL 内嵌签名的 2.0.1 驱动。2.2.0 的 WHQL 签名放在 .cat 文件里，
+/// 直接注册服务会被系统拒绝（实测错误 1275：此驱动程序被阻止加载）。
+///
+/// 装完需要重启程序：LHM 的 PawnIo.Version 是静态属性，首次访问时就缓存了
+/// "未安装" 的结果，不重启不会重新探测。
+bool CHardwareSampler::TryInstallPawnIODriver()
+{
+    const CString srcSys = ExeDirectory() + _T("PawnIO.sys");
+    if (::GetFileAttributes(srcSys) == INVALID_FILE_ATTRIBUTES)
+    {
+        LogLine(_T("程序目录下没有 PawnIO.sys，跳过自动安装"));
+        return false;
+    }
+
+    const int answer = ::MessageBox(nullptr,
+        _T("TrafficBar 读取 CPU/GPU 温度和功耗需要 PawnIO 内核驱动。\n\n")
+        _T("检测到程序目录里已附带该驱动，现在自动安装吗？\n\n")
+        _T("安装内容：\n")
+        _T("  · 复制 PawnIO.sys 到 C:\\Program Files\\PawnIO\n")
+        _T("  · 注册为系统服务并启动\n")
+        _T("  · 写入卸载信息（用于程序识别驱动已就绪）\n\n")
+        _T("来源：开源项目 PawnIO（GPL-2.0，https://pawnio.eu）。安装后需重启本程序。"),
+        _T("安装 PawnIO 驱动"),
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1);
+    if (answer != IDYES)
+    {
+        LogLine(_T("用户取消了 PawnIO 驱动安装"));
+        return false;
+    }
+
+    // 1) 复制驱动到固定位置
+    const CString targetDir = _T("C:\\Program Files\\PawnIO");
+    ::CreateDirectory(targetDir, nullptr);
+    const CString targetSys = targetDir + _T("\\PawnIO.sys");
+    if (!::CopyFile(srcSys, targetSys, FALSE))
+    {
+        CString msg;
+        msg.Format(_T("复制 PawnIO.sys 失败 err=%lu"), ::GetLastError());
+        LogLine(msg);
+        return false;
+    }
+    LogLine(_T("PawnIO.sys 已复制到 ") + targetSys);
+
+    // 2) 注册并启动内核驱动服务
+    SC_HANDLE scm = ::OpenSCManager(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
+    if (scm == nullptr)
+    {
+        CString msg;
+        msg.Format(_T("打开服务管理器失败 err=%lu"), ::GetLastError());
+        LogLine(msg);
+        return false;
+    }
+
+    CString binPath;
+    binPath.Format(_T("\\??\\%s"), static_cast<LPCTSTR>(targetSys));
+
+    SC_HANDLE svc = ::CreateService(scm, _T("PawnIO"), _T("PawnIO Kernel Driver"),
+        SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER, SERVICE_AUTO_START,
+        SERVICE_ERROR_NORMAL, binPath, nullptr, nullptr, nullptr, nullptr, nullptr);
+    if (svc == nullptr && ::GetLastError() == ERROR_SERVICE_EXISTS)
+        svc = ::OpenService(scm, _T("PawnIO"), SERVICE_ALL_ACCESS);
+
+    bool started = false;
+    if (svc != nullptr)
+    {
+        if (::StartService(svc, 0, nullptr))
+        {
+            started = true;
+            LogLine(_T("PawnIO 服务已启动"));
+        }
+        else
+        {
+            const DWORD err = ::GetLastError();
+            CString msg;
+            // 1056 = 服务已在运行，视为成功
+            if (err == ERROR_SERVICE_ALREADY_RUNNING)
+            {
+                started = true;
+                msg = _T("PawnIO 服务已在运行");
+            }
+            else
+            {
+                msg.Format(_T("启动 PawnIO 服务失败 err=%lu"), err);
+            }
+            LogLine(msg);
+        }
+        ::CloseServiceHandle(svc);
+    }
+    else
+    {
+        CString msg;
+        msg.Format(_T("注册 PawnIO 服务失败 err=%lu"), ::GetLastError());
+        LogLine(msg);
+    }
+    ::CloseServiceHandle(scm);
+
+    // 3) 写卸载项（LHM 靠 DisplayVersion 判断已安装）
+    HKEY key = nullptr;
+    if (::RegCreateKeyEx(HKEY_LOCAL_MACHINE,
+        _T("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PawnIO"),
+        0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS)
+    {
+        const wchar_t* version = L"2.0.1.0";
+        ::RegSetValueEx(key, _T("DisplayVersion"), 0, REG_SZ,
+            reinterpret_cast<const BYTE*>(version),
+            static_cast<DWORD>((wcslen(version) + 1) * sizeof(wchar_t)));
+        const wchar_t* publisher = L"namazso";
+        ::RegSetValueEx(key, _T("Publisher"), 0, REG_SZ,
+            reinterpret_cast<const BYTE*>(publisher),
+            static_cast<DWORD>((wcslen(publisher) + 1) * sizeof(wchar_t)));
+        ::RegCloseKey(key);
+    }
+
+    if (started)
+    {
+        LogLine(_T("PawnIO 驱动安装完成"));
+        ::MessageBox(nullptr,
+            _T("PawnIO 驱动安装完成。\n\n请重启 TrafficBar，温度和功耗就会正常显示。"),
+            _T("TrafficBar"), MB_OK | MB_ICONINFORMATION);
+    }
+    return started;
+}
+
 void CHardwareSampler::Init()
 {
     // 强制从 exe 所在目录加载，别被 PATH 里同名 DLL 顶掉
@@ -110,9 +250,13 @@ void CHardwareSampler::Init()
 
     if (!IsPawnIODriverPresent())
     {
-        m_lastError = _T("未检测到 PawnIO 驱动：温度/功耗会读取失败。")
-            _T("请执行 winget install -e --id namazso.PawnIO 后重启本程序");
-        LogLine(m_lastError);
+        LogLine(_T("未检测到 PawnIO 驱动，尝试自动安装"));
+        if (!TryInstallPawnIODriver())
+        {
+            m_lastError = _T("未检测到 PawnIO 驱动：温度/功耗会读取失败。")
+                _T("可执行 winget install -e --id namazso.PawnIO 手动安装后重启");
+            LogLine(m_lastError);
+        }
     }
     else
     {

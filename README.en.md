@@ -61,12 +61,10 @@ The details live in the source comments — search for 「踩过」 or 「坑」
 
 - Windows 11 (Windows 10 probably works, untested)
 - **Administrator privileges** — required both for taskbar embedding and sensor access
-- **PawnIO driver required**: LibreHardwareMonitor 0.9.5+ uses PawnIO for MSR access and
-  does not ship the driver. Without it, temperature and power read as `--`.
-  ```
-  winget install -e --id namazso.PawnIO
-  ```
-  or grab the installer from [PawnIO.Setup Releases](https://github.com/namazso/PawnIO.Setup/releases)
+- **PawnIO driver**: LibreHardwareMonitor 0.9.5+ uses PawnIO for MSR access.
+  **The driver ships with this package** (`PawnIO.sys`, 83 KB); on first launch the app
+  offers to install it automatically — just click Yes. You can also run
+  `winget install -e --id namazso.PawnIO` manually.
 - No extra runtime needed beyond .NET Framework 4.7.2 (bundled with Windows)
 
 ---
@@ -122,6 +120,7 @@ src/                     source
 res/trafficbar.ico       app and tray icon
 docs/screenshot.png      screenshot
 dist/                    prebuilt binaries
+dist/PawnIO.sys         driver (GPL-2.0, auto-installable on first run)
 ```
 
 ### Why dependencies live in `bin/`
@@ -166,13 +165,17 @@ Best cure is to keep the app off synced folders, or repair the label at startup 
 sc query PawnIO
 ```
 
-If it reports the service is not installed, install it:
+If it reports the service is not installed, the app will offer to install it
+automatically on next launch (the driver ships with the package). To install manually:
 
 ```bat
 winget install -e --id namazso.PawnIO
 ```
 
-Then restart the app. Symptom of a missing driver: `HW cpu=0.0C/0.0W gpu=-1.0C/-1.0W`
+Then restart the app.
+
+> If antivirus blocks the automatic install (registering a kernel driver is a
+> sensitive action), use the `winget` command above instead — same result. Symptom of a missing driver: `HW cpu=0.0C/0.0W gpu=-1.0C/-1.0W`
 in the log — no error is raised, but the values are zero because
 LibreHardwareMonitor can't get MSR access.
 

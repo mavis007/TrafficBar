@@ -55,12 +55,9 @@
 
 - Windows 11（Win10 理论上可用，未验证）
 - **需要管理员权限**：嵌入任务栏和读取硬件传感器都需要
-- **需要安装 PawnIO 驱动**：LibreHardwareMonitor 0.9.5 起改用 PawnIO 读 MSR，
-  它的发布包里不含驱动，必须单独安装，否则温度和功耗读不出来（只显示 `--`）
-  ```
-  winget install -e --id namazso.PawnIO
-  ```
-  或从 [PawnIO.Setup Releases](https://github.com/namazso/PawnIO.Setup/releases) 下载安装包
+- **PawnIO 驱动**：LibreHardwareMonitor 0.9.5 起改用 PawnIO 读 MSR。
+  **发布包已附带驱动**（`PawnIO.sys`，83 KB），首次启动时程序会询问是否自动安装，
+  点「是」即可，无需另外下载。也可以自行 `winget install -e --id namazso.PawnIO`
 - 无需额外安装 .NET 运行时（.NET Framework 4.7.2 系统自带）
 
 ---
@@ -115,6 +112,7 @@ src/                    源码
 res/trafficbar.ico      应用与托盘图标
 docs/screenshot.png     截图
 dist/                   编译好的可执行版本
+dist/PawnIO.sys         驱动文件（GPL-2.0，首次运行时可自动安装）
 ```
 
 ### 依赖为什么放在 bin 子目录
@@ -158,14 +156,18 @@ icacls "." /setintegritylevel Medium /T /C
 sc query PawnIO
 ```
 
-提示「指定的服务未安装」就是缺驱动，装它：
+提示「指定的服务未安装」就是缺驱动。程序首次启动时会自动检测并询问是否安装
+（驱动随包附带），如果当时点了「取消」，可以手动装：
 
 ```bat
 winget install -e --id namazso.PawnIO
 ```
 
-装完重启程序即可。缺驱动时的特征是：日志里 `HW cpu=0.0C/0.0W gpu=-1.0C/-1.0W`，
+装完**重启程序**即可。缺驱动时的特征是：日志里 `HW cpu=0.0C/0.0W`，
 采集不会报错但读数是 0 —— 因为 LibreHardwareMonitor 拿不到 MSR 访问权限。
+
+> 如果杀毒软件拦截了自动安装（程序注册内核驱动属于敏感行为），
+> 请改用上面的 `winget` 命令安装，效果完全一样。
 
 其他可能：
 
