@@ -77,10 +77,13 @@ private:
 
     typedef std::shared_ptr<OHM::IMonitor>(__cdecl* FnCreate)();
     typedef std::wstring(__cdecl* FnError)();
+    typedef const wchar_t*(__cdecl* FnTree)();
 
     HMODULE m_dll{};
     std::shared_ptr<OHM::IMonitor> m_inst;
     FnCreate m_create{};
+    FnTree m_getTree{};
+    bool m_treeLogged{};
     bool m_available{};
     float m_cpuTemp{};
     float m_cpuPower{};

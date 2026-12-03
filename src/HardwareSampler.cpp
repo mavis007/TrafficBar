@@ -244,6 +244,9 @@ void CHardwareSampler::Init()
         return;
     }
 
+    // 硬件树导出（诊断用，可选）
+    m_getTree = reinterpret_cast<FnTree>(::GetProcAddress(m_dll, "TbGetHardwareTree"));
+
     m_inst->SetCpuEnable(true);
     m_inst->SetGpuEnable(true);
     m_available = true;
@@ -286,6 +289,23 @@ void CHardwareSampler::Sample()
 
     // 每 30 次采样（约 30 秒）记一行，方便用户反馈「某个平台读不到传感器」时定位：
     // 四项全是 -1 说明整轮采集失败；只有 GPU 项是 -1 说明只有显卡没识别到。
+    // 第一次采样时把 LHM 枚举到的硬件树写进日志，用于诊断读不到数据的平台
+    if (m_getTree != nullptr && !m_treeLogged)
+    {
+        m_treeLogged = true;
+        const wchar_t* tree = m_getTree();
+        if (tree != nullptr && *tree != L'\0')
+        {
+            LogLine(L"=== 硬件树开始（type: 2=CPU 4=NVIDIA 5=AMD 8=HDD 14=Intel显卡）===");
+            LogLine(tree);
+            LogLine(L"=== 硬件树结束 ===");
+        }
+        else
+        {
+            LogLine(L"硬件树为空：LHM 没有枚举到任何硬件");
+        }
+    }
+
     static int tick = 0;
     if ((tick++ % 30) == 0)
     {
