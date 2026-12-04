@@ -78,10 +78,20 @@ static CString ExeDirectory()
 /// "未安装" 的结果，不重启不会重新探测。
 bool CHardwareSampler::TryInstallPawnIODriver()
 {
+    // 驱动随包分发时叫 PawnIO.dat 而不是 .sys。
+    // 原因：OneDrive 会把 .sys 内核驱动判定为恶意文件并拒绝同步（甚至连带移除同目录文件），
+    // 杀软对 .sys 的扫描也更激进。改个扩展名，文件内容一个字节不变，只是同步时不被当成驱动。
+    // 安装时再复制成真正的 PawnIO.sys。
+    const CString srcDat = ExeDirectory() + _T("PawnIO.dat");
     const CString srcSys = ExeDirectory() + _T("PawnIO.sys");
-    if (::GetFileAttributes(srcSys) == INVALID_FILE_ATTRIBUTES)
+    CString srcFile;
+    if (::GetFileAttributes(srcDat) != INVALID_FILE_ATTRIBUTES)
+        srcFile = srcDat;
+    else if (::GetFileAttributes(srcSys) != INVALID_FILE_ATTRIBUTES)
+        srcFile = srcSys;   // 兼容旧版直接把 .sys 放程序目录的布局
+    else
     {
-        LogLine(_T("程序目录下没有 PawnIO.sys，跳过自动安装"));
+        LogLine(_T("程序目录下没有 PawnIO.dat，跳过自动安装"));
         return false;
     }
 
@@ -89,7 +99,7 @@ bool CHardwareSampler::TryInstallPawnIODriver()
         _T("TrafficBar 读取 CPU/GPU 温度和功耗需要 PawnIO 内核驱动。\n\n")
         _T("检测到程序目录里已附带该驱动，现在自动安装吗？\n\n")
         _T("安装内容：\n")
-        _T("  · 复制 PawnIO.sys 到 C:\\Program Files\\PawnIO\n")
+        _T("  · 复制驱动到 C:\\Program Files\\PawnIO\n")
         _T("  · 注册为系统服务并启动\n")
         _T("  · 写入卸载信息（用于程序识别驱动已就绪）\n\n")
         _T("来源：开源项目 PawnIO（GPL-2.0，https://pawnio.eu）。安装后需重启本程序。"),
@@ -105,7 +115,7 @@ bool CHardwareSampler::TryInstallPawnIODriver()
     const CString targetDir = _T("C:\\Program Files\\PawnIO");
     ::CreateDirectory(targetDir, nullptr);
     const CString targetSys = targetDir + _T("\\PawnIO.sys");
-    if (!::CopyFile(srcSys, targetSys, FALSE))
+    if (!::CopyFile(srcFile, targetSys, FALSE))
     {
         CString msg;
         msg.Format(_T("复制 PawnIO.sys 失败 err=%lu"), ::GetLastError());

@@ -220,7 +220,7 @@ Latest builds on [Releases](https://github.com/mavis007/TrafficBar/releases).
 
 ### v1.0.3 — Driver bundled
 
-- `dist/PawnIO.sys` ships with the release (83 KB, GPL-2.0)
+- The driver ships as `dist/PawnIO.dat` (83 KB, GPL-2.0) — see the note on the extension below
 - On first launch, if the driver is missing, the app asks and then installs it automatically:
   copy driver → register kernel service → write uninstall info
 - Ships 2.0.1 rather than the newer 2.2.0: the latter's signature lives in a `.cat` file, so

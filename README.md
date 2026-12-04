@@ -206,7 +206,7 @@ winget install -e --id namazso.PawnIO
 
 ### v1.0.3 — 随包附带驱动
 
-- `dist/PawnIO.sys` 随包附带（83 KB，GPL-2.0）
+- `dist/PawnIO.dat` 随包附带（83 KB，GPL-2.0）
 - 首次启动检测到驱动缺失时弹窗询问，同意后自动完成安装：复制驱动 → 注册内核服务 → 写卸载信息
 - 附带 2.0.1 而不是最新的 2.2.0：后者的签名在 `.cat` 文件里，单独分发 `.sys` 会被系统拒绝加载
 
