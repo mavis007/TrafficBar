@@ -1,4 +1,4 @@
-﻿# TrafficBar
+# TrafficBar
 
 **Network speed, CPU/GPU temperature & power, and battery status — right on your Windows 11 taskbar.**
 
@@ -196,6 +196,22 @@ value simply isn't measurable. Expected behavior.
 ## Changelog
 
 Latest builds on [Releases](https://github.com/mavis007/TrafficBar/releases).
+
+### v1.0.7 — Driver renamed to dodge OneDrive false positives
+
+- The bundled driver is now `PawnIO.dat` instead of `PawnIO.sys`. OneDrive classifies a `.sys`
+  kernel driver as malicious, refuses to sync it, and in practice removes neighbouring files too
+  (the project's `src` directory was lost this way once). Only the extension changed; the installer
+  copies it to `PawnIO.sys`
+- Still accepts the old layout: a plain `.sys` next to the executable works too
+
+### v1.0.6 — Adjustable font and spacing
+
+- **Font size**: enter a numeric font size (8–24) from the context menu; label follows at 72%,
+  network text at 93%
+- **Row gap**: enter a pixel value (−12 to 20); 0 is standard, negative tightens, positive spreads
+- Column widths scale with the font, so no column collisions at any size
+- Both settings persisted to `config.ini`
 
 ### v1.0.5 — Stability and configurability
 
